@@ -547,6 +547,24 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 		return s.passthrough(sql, args, binary)
 	}
 	switch n := st.(type) {
+	case *ast.AlterTableStmt:
+		if t := x.ManagedTable(n.Table); t != nil {
+			return s.doAlter(x, n, t)
+		}
+	case *ast.CreateIndexStmt:
+		if t := x.ManagedTable(n.Table); t != nil {
+			return s.doCreateIndex(x, n, t)
+		}
+	case *ast.DropIndexStmt:
+		if t := x.ManagedTable(n.Table); t != nil {
+			return s.doDropIndex(x, n, t)
+		}
+	case *ast.RenameTableStmt:
+		for _, tt := range n.TableToTables {
+			if x.ManagedTable(tt.OldTable) != nil {
+				return s.doRenameTables(x, n)
+			}
+		}
 	case *ast.AnalyzeTableStmt:
 		// Statistics maintenance only reads the table; allowed on branched
 		// tables (the statistics describe the shared physical table).

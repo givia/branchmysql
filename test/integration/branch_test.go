@@ -477,7 +477,9 @@ func TestUnsupportedIsExplicit(t *testing.T) {
 		"SELECT * FROM customer WHERE id = 1 FOR UPDATE NOWAIT",
 		"SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
 		"SET SESSION transaction_isolation = 'SERIALIZABLE'",
-		"ALTER TABLE customer ADD COLUMN x INT",
+		"ALTER TABLE customer DROP PRIMARY KEY",
+		"ALTER TABLE orders ADD CONSTRAINT fk FOREIGN KEY (customer_id) REFERENCES customer (id)",
+		"ALTER TABLE customer ADD COLUMN branch_id INT",
 		"DROP TABLE orders",
 		"CREATE VIEW v_customer AS SELECT * FROM customer",
 		"LOCK TABLES customer WRITE",
@@ -999,4 +1001,57 @@ func TestMultiTableDML(t *testing.T) {
 
 	_, err := a.ExecContext(context.Background(), "DELETE c, r FROM customer c JOIN region_note r ON r.city = c.city")
 	expectErr(t, err, 1235) // branched and unbranched targets together
+}
+
+func TestSchemaChanges(t *testing.T) {
+	e := newEnv(t, "bm_ddl", defaultOpts(), shopSchema, "customer", "orders")
+	ctx := context.Background()
+	integ := e.conn(t, "")
+	mustExec(t, integ, "BRANCH CREATE A")
+	a := e.conn(t, "A")
+	mustExec(t, a, "UPDATE customer SET city = 'Branch' WHERE id = 1")
+
+	// Columns: the schema is shared, data stays per branch.
+	mustExec(t, integ, "ALTER TABLE customer ADD COLUMN phone VARCHAR(20) NULL AFTER name")
+	expect(t, columns(t, a, "SELECT * FROM customer"), "id", "name", "phone", "city")
+	mustExec(t, a, "UPDATE customer SET phone = '111' WHERE id = 1")
+	expect(t, rows(t, a, "SELECT phone, city FROM customer WHERE id = 1"), "111|Branch")
+	expect(t, rows(t, integ, "SELECT phone, city FROM customer WHERE id = 1"), "NULL|Amsterdam")
+	mustExec(t, integ, "ALTER TABLE customer MODIFY COLUMN city VARCHAR(200) NOT NULL")
+	mustExec(t, integ, "ALTER TABLE customer RENAME COLUMN name TO full_name")
+	expect(t, rows(t, a, "SELECT full_name FROM customer WHERE id = 2"), "Bob")
+
+	// Indexes get the branch-prefixed layout.
+	mustExec(t, integ, "ALTER TABLE customer ADD INDEX by_phone (phone)")
+	mustExec(t, integ, "CREATE INDEX by_name ON customer (full_name, city)")
+	expect(t, rows(t, e.backend, "SELECT COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = 'bm_ddl' AND TABLE_NAME = 'customer' AND INDEX_NAME = 'by_name' ORDER BY SEQ_IN_INDEX"),
+		"branch_id", "full_name", "city", "id", "revision")
+	mustExec(t, integ, "DROP INDEX by_name ON customer")
+
+	// UNIQUE: validated against every branch's visible rows first.
+	mustExec(t, a, "UPDATE customer SET phone = '111' WHERE id = 2") // a duplicate only branch A sees
+	_, err := integ.ExecContext(ctx, "ALTER TABLE customer ADD UNIQUE KEY phone_uq (phone)")
+	expectErr(t, err, 1062)
+	if !strings.Contains(err.Error(), "branch 'A'") {
+		t.Fatalf("error should name the branch: %v", err)
+	}
+	mustExec(t, a, "UPDATE customer SET phone = '112' WHERE id = 1")
+	mustExec(t, integ, "ALTER TABLE customer ADD UNIQUE KEY phone_uq (phone)")
+	_, err = a.ExecContext(ctx, "INSERT INTO customer (full_name, phone, city) VALUES ('Dup', '112', 'x')")
+	expectErr(t, err, 1062)
+	_, err = integ.ExecContext(ctx, "ALTER TABLE customer DROP COLUMN phone")
+	expectErr(t, err, 1235) // part of a UNIQUE key
+	mustExec(t, integ, "ALTER TABLE customer DROP INDEX phone_uq")
+	mustExec(t, a, "INSERT INTO customer (full_name, phone, city) VALUES ('Dup', '112', 'x')")
+	mustExec(t, integ, "ALTER TABLE customer DROP COLUMN phone")
+	expect(t, columns(t, a, "SELECT * FROM customer"), "id", "full_name", "city")
+
+	// RENAME TABLE keeps every branch's data.
+	mustExec(t, integ, "RENAME TABLE orders TO purchase")
+	mustExec(t, a, "UPDATE purchase SET amount = 1 WHERE id = 10")
+	expect(t, rows(t, a, "SELECT amount FROM purchase WHERE id = 10"), "1")
+	expect(t, rows(t, integ, "SELECT amount FROM purchase WHERE id = 10"), "100")
+	mustExec(t, integ, "ALTER TABLE purchase RENAME TO orders, COMMENT = 'orders'")
+	expect(t, rows(t, a, "SELECT amount FROM orders WHERE id = 10"), "1")
+	expect(t, rows(t, integ, "BRANCH TABLES"), "customer|1|id|id", "orders|2|id|NULL")
 }

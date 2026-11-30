@@ -929,6 +929,62 @@ func (c *Catalog) Forget(conn *client.Conn, names []string) error {
 	return c.Load(conn)
 }
 
+// AllBranches lists every branch.
+func (c *Catalog) AllBranches() []*Branch {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	var out []*Branch
+	for _, b := range c.branches {
+		out = append(out, b)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// SetConstraints stores a managed table's logical UNIQUE keys and foreign
+// keys (after DDL) and reloads the catalog.
+func (c *Catalog) SetConstraints(conn *client.Conn, table string, us []*UniqueKey, fks []*ForeignKey) error {
+	if _, err := conn.Execute(fmt.Sprintf("UPDATE %s SET unique_keys = ?, foreign_keys = ? WHERE name = ?", c.T(TablesTable)),
+		encodeUniques(us), encodeFKs(fks), table); err != nil {
+		return err
+	}
+	return c.Load(conn)
+}
+
+// RenameTable follows a RENAME TABLE of a managed table, including the
+// foreign keys of other tables that reference it.
+func (c *Catalog) RenameTable(conn *client.Conn, old, newName string) error {
+	if _, err := conn.Execute(fmt.Sprintf("UPDATE %s SET name = ? WHERE name = ?", c.T(TablesTable)), newName, old); err != nil {
+		return err
+	}
+	c.mu.RLock()
+	var updates [][2]string
+	for name, t := range c.tables {
+		changed := false
+		var fks []*ForeignKey
+		for _, f := range t.FKs {
+			nf := *f
+			if nf.Parent == old {
+				nf.Parent, changed = newName, true
+			}
+			fks = append(fks, &nf)
+		}
+		if changed {
+			if name == old {
+				name = newName
+			}
+			updates = append(updates, [2]string{name, encodeFKs(fks)})
+		}
+	}
+	c.mu.RUnlock()
+	for _, u := range updates {
+		if _, err := conn.Execute(fmt.Sprintf("UPDATE %s SET foreign_keys = ? WHERE name = ?", c.T(TablesTable)), u[1], u[0]); err != nil {
+			return err
+		}
+	}
+	return c.Load(conn)
+}
+
 // NewStatic builds a catalog from in-memory definitions (tests, tools).
 func NewStatic(db string, tables ...*Table) *Catalog {
 	c := &Catalog{DB: db, tables: map[string]*Table{}, branches: map[int64]*Branch{}, byName: map[string]*Branch{}}
