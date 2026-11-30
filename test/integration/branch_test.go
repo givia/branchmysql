@@ -1256,14 +1256,28 @@ func TestLogicalViews(t *testing.T) {
 		t.Fatalf("SHOW CREATE VIEW: %s", def)
 	}
 
-	// Not updatable.
+	// Aggregating views are not updatable (MySQL's error, naming the view).
 	_, err := a.ExecContext(ctx, "UPDATE big_spenders SET name = 'x'")
-	if err == nil {
-		t.Fatal("update through a view over branched tables must fail")
+	expectErr(t, err, 1288)
+	if !strings.Contains(err.Error(), "big_spenders") {
+		t.Fatalf("error should name the view: %v", err)
 	}
+	// Merge views are: writes go to the base table, within the view's WHERE, in the branch.
+	mustExec(t, integ, "CREATE VIEW amsterdam AS SELECT * FROM customer WHERE city = 'Amsterdam'")
+	r := mustExec(t, a, "UPDATE amsterdam SET name = CONCAT(name, '!')")
+	if n, _ := r.RowsAffected(); n != 3 {
+		t.Fatalf("view update affected %d", n)
+	}
+	mustExec(t, a, "UPDATE amsterdam AS x NATURAL JOIN amsterdam AS y SET x.city = 'Amsterdam' WHERE x.id = 5")
+	mustExec(t, a, "DELETE FROM amsterdam WHERE id = 5")
+	mustExec(t, a, "INSERT INTO amsterdam (id, name, city) VALUES (60, 'ViaView', 'Amsterdam')")
+	expect(t, rows(t, a, "SELECT id, name FROM amsterdam ORDER BY id"), "1|Alice!", "2|Bob!", "60|ViaView")
+	expect(t, rows(t, a, "SELECT name FROM customer WHERE id = 3"), "Carol") // outside the view: untouched
+	expect(t, rows(t, integ, "SELECT id, name FROM amsterdam ORDER BY id"), "1|Alice", "2|Bob", "5|Eve")
+	mustExec(t, integ, "DROP VIEW amsterdam")
 
 	mustExec(t, integ, "CREATE OR REPLACE VIEW top_name (who) AS SELECT name FROM big_spenders WHERE total < 100")
-	expect(t, rows(t, a, "SELECT who FROM top_name"), "Eve")
+	expectSet(t, rows(t, integ, "SELECT who FROM top_name"), "Carol", "Eve") // (Eve was deleted in A above)
 	mustExec(t, integ, "DROP VIEW top_name, big_spenders")
 	_, err = a.ExecContext(ctx, "SELECT * FROM big_spenders")
 	expectErr(t, err, 1146)

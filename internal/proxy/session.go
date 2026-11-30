@@ -491,6 +491,9 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 		}
 	}
 	x := s.ctx()
+	if err := s.prepareViewDML(x, st); err != nil {
+		return nil, err
+	}
 	switch n := st.(type) {
 	case *ast.SelectStmt, *ast.SetOprStmt:
 		if err := s.implicitBegin(); err != nil {
@@ -811,6 +814,9 @@ func (s *Session) explainVariant(sql string, args []any, binary bool) (*mysql.Re
 		return nil, true, err
 	}
 	r, err := s.exec(m+out, binary)
+	if err != nil && isGroupByStrictness(err) && strings.Contains(s.sqlMode, "ONLY_FULL_GROUP_BY") {
+		r, err = s.execRelaxedGroupBy(m+out, binary)
+	}
 	return r, true, err
 }
 

@@ -51,6 +51,21 @@ func (s *Session) doPrepare(x *rewrite.Ctx, n *ast.PrepareStmt, sql string) (*my
 		}
 		return r, err
 	}
+	if !s.touchesManaged(x, stmts[0]) {
+		// Nothing branched: MySQL prepares and executes it natively, with
+		// its own parameter checks.
+		r, err := s.passthrough(sql, nil, false)
+		if err == nil {
+			s.sqlPrep[name] = &sqlPrepared{text: text, native: true}
+		}
+		return r, err
+	}
+	// Let MySQL check the statement as written (prepare-time errors such as
+	// duplicate columns); it is never executed there.
+	if _, err := s.be.Execute("PREPARE `_bm_check` FROM " + catalog.QuoteString(text, s.noBackslash)); err != nil {
+		return nil, err
+	}
+	_, _ = s.be.Execute("DEALLOCATE PREPARE `_bm_check`")
 	if prev := s.sqlPrep[name]; prev != nil && prev.native {
 		_, _ = s.be.Execute("DEALLOCATE PREPARE " + catalog.QuoteIdent(n.Name))
 	}
@@ -59,6 +74,7 @@ func (s *Session) doPrepare(x *rewrite.Ctx, n *ast.PrepareStmt, sql string) (*my
 }
 
 func (s *Session) doExecute(n *ast.ExecuteStmt, sql string) (*mysql.Result, error) {
+	var err error
 	p := s.sqlPrep[strings.ToLower(n.Name)]
 	if p == nil {
 		return nil, mysql.NewError(1243, fmt.Sprintf("Unknown prepared statement handler (%s) given to EXECUTE", n.Name))
@@ -98,7 +114,16 @@ func (s *Session) doExecute(n *ast.ExecuteStmt, sql string) (*mysql.Result, erro
 	if want := rewrite.CountParams(stmts[0]); want != len(args) {
 		return nil, mysql.NewError(1210, "Incorrect arguments to EXECUTE")
 	}
-	return s.handle0(p.text, args, false)
+	// Substitute the values in the parsed statement and run it as a plain
+	// query (text rows, as the client expects from COM_QUERY).
+	if err := rewrite.BindParams(stmts[0], args); err != nil {
+		return nil, err
+	}
+	text, err := s.ctx().Restore(stmts[0])
+	if err != nil {
+		return nil, err
+	}
+	return s.handle0(text, nil, false)
 }
 
 func (s *Session) doDeallocate(n *ast.DeallocateStmt, sql string) (*mysql.Result, error) {
