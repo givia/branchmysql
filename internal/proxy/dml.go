@@ -690,7 +690,7 @@ func (s *Session) doInsert(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table) 
 	}
 	upsert := len(n.OnDuplicate) > 0
 	for _, a := range n.OnDuplicate {
-		if t.PKIndex(a.Column.Name.O) >= 0 {
+		if t.PKIndex(a.Column.Name.O) >= 0 || (n.Select != nil && len(sourceRefs(a.Expr, t)) > 0) {
 			return s.writeTx(func() (*mysql.Result, error) { return s.upsertMovingKeys(x, n, t) })
 		}
 	}
@@ -1632,6 +1632,7 @@ func (s *Session) doUpdateMulti(x *rewrite.Ctx, n *ast.UpdateStmt) (*mysql.Resul
 	}
 	assigned := map[*source]map[string]bool{}
 	var sets []string
+	var pkMove *source
 	for _, a := range n.List {
 		c := a.Column
 		var src *source
@@ -1655,7 +1656,7 @@ func (s *Session) doUpdateMulti(x *rewrite.Ctx, n *ast.UpdateStmt) (*mysql.Resul
 				return nil, mysql.NewError(mysql.ER_BAD_FIELD_ERROR, fmt.Sprintf("Unknown column '%s' in 'field list'", c.Name.O))
 			}
 			if src.t.PKIndex(c.Name.O) >= 0 {
-				return nil, rewrite.Unsupported("updating primary key columns of branched tables")
+				pkMove = src
 			}
 			for _, ref := range s.p.cat.Children(src.t.Name) {
 				for _, pc := range ref.FK.ParentCols {
@@ -1677,6 +1678,16 @@ func (s *Session) doUpdateMulti(x *rewrite.Ctx, n *ast.UpdateStmt) (*mysql.Resul
 			return nil, err
 		}
 		sets = append(sets, as)
+	}
+	if pkMove != nil {
+		if len(assigned) > 1 {
+			return nil, rewrite.Unsupported("a multi-table UPDATE changing primary keys and also assigning other tables")
+		}
+		from, err := x.Restore(n.TableRefs.TableRefs)
+		if err != nil {
+			return nil, err
+		}
+		return s.doUpdateKeysFrom(x, n, pkMove.t, pkMove.alias, from)
 	}
 	var targets []*multiTarget
 	for _, src := range srcs {
@@ -1805,9 +1816,12 @@ func (s *Session) doDeleteMulti(x *rewrite.Ctx, n *ast.DeleteStmt) (*mysql.Resul
 // INSERT path (duplicate keys, UNIQUE and child FK checks; swapping keys
 // works). Foreign keys referencing a moved key apply ON UPDATE RESTRICT.
 func (s *Session) doUpdateKeys(x *rewrite.Ctx, n *ast.UpdateStmt, t *catalog.Table, alias string) (*mysql.Result, error) {
-	if n.IgnoreErr {
-		return nil, rewrite.Unsupported("UPDATE IGNORE changing primary keys of branched tables")
-	}
+	return s.doUpdateKeysFrom(x, n, t, alias, "")
+}
+
+// doUpdateKeysFrom: from is the join of a multi-table UPDATE (each target row
+// is updated once, from its first matching join row), "" for one table.
+func (s *Session) doUpdateKeysFrom(x *rewrite.Ctx, n *ast.UpdateStmt, t *catalog.Table, alias, from string) (*mysql.Result, error) {
 	exprs := map[string]string{} // column -> SQL of its new value
 	var order []string
 	for _, a := range n.List {
@@ -1853,11 +1867,23 @@ func (s *Session) doUpdateKeys(x *rewrite.Ctx, n *ast.UpdateStmt, t *catalog.Tab
 	if err != nil {
 		return nil, err
 	}
+	if ord == "" && from == "" {
+		// MySQL updates in the order it reads the rows: primary key order
+		// for a table scan.
+		var pk []string
+		for _, p := range t.PK {
+			pk = append(pk, a+"."+q(p))
+		}
+		ord = " ORDER BY " + strings.Join(pk, ", ")
+	}
 	lim, err := restoreOpt(x, " ", n.Limit)
 	if err != nil {
 		return nil, err
 	}
-	query := fmt.Sprintf("SELECT %s FROM %s AS %s%s%s%s", strings.Join(sel, ", "), q(t.Name), a, where, ord, lim)
+	if from == "" {
+		from = q(t.Name) + " AS " + a
+	}
+	query := fmt.Sprintf("SELECT %s FROM %s%s%s%s", strings.Join(sel, ", "), from, where, ord, lim)
 	return s.writeTx(func() (*mysql.Result, error) {
 		st, err := x.ParseOne(query)
 		if err != nil {
@@ -1878,12 +1904,31 @@ func (s *Session) doUpdateKeys(x *rewrite.Ctx, n *ast.UpdateStmt, t *catalog.Tab
 		var oldKeys []key
 		var rows [][]ast.ExprNode
 		var changed uint64
+		var rowChanged []bool
+		var rowNew []key
+		seenKey := map[string]bool{}
 		for i := 0; i < r.RowNumber(); i++ {
 			k := make(key, np)
 			for j := range k {
 				k[j], _ = r.GetString(i, j)
 			}
+			if seenKey[string(lockKey(k))] {
+				continue
+			}
+			seenKey[string(lockKey(k))] = true
 			oldKeys = append(oldKeys, k)
+			nk := make(key, np)
+			for j, pcol := range t.PK {
+				for ci, c := range t.Columns {
+					if strings.EqualFold(c, pcol) {
+						nk[j], _ = r.GetString(i, np+ci)
+					}
+				}
+				if cv, err := canonicalKey(nk[j], t.PKKind[j]); err == nil {
+					nk[j] = cv
+				}
+			}
+			rowNew = append(rowNew, nk)
 			var row []ast.ExprNode
 			var newAssigned []string
 			for j := 0; j < nc; j++ {
@@ -1900,23 +1945,78 @@ func (s *Session) doUpdateKeys(x *rewrite.Ctx, n *ast.UpdateStmt, t *catalog.Tab
 					newAssigned = append(newAssigned, v)
 				}
 			}
+			ch := false
 			for j := range oldVals {
 				ov := "\x00NULL"
 				if null, _ := r.IsNull(i, np+nc+j); !null {
 					ov, _ = r.GetString(i, np+nc+j)
 				}
 				if ov != newAssigned[j] {
-					changed++
+					ch = true
 					break
 				}
 			}
+			if ch {
+				changed++
+			}
+			rowChanged = append(rowChanged, ch)
 			rows = append(rows, row)
 		}
 		if len(rows) == 0 {
 			return &mysql.Result{}, nil
 		}
-		if err := s.lockKeys(t, oldKeys); err != nil {
+		// MySQL changes the rows one at a time, checking each new key
+		// against the keys present at that moment: moving onto a key that a
+		// later row would vacate still fails (1062), or skips the row with
+		// IGNORE.
+		newKeys := rowNew
+		for i := range rows {
+			for j := range oldKeys[i] {
+				if cv, err := canonicalKey(oldKeys[i][j], t.PKKind[j]); err == nil {
+					oldKeys[i][j] = cv
+				}
+			}
+		}
+		if err := s.lockKeys(t, append(append([]key{}, oldKeys...), newKeys...)); err != nil {
 			return nil, err
+		}
+		occupied := map[string]bool{}
+		present, err := s.candidates(x, t, "_bm_e", " WHERE "+s.inList(t, "_bm_e", newKeys), "", "")
+		if err != nil {
+			return nil, err
+		}
+		for _, k := range present {
+			occupied[string(lockKey(k))] = true
+		}
+		var skipped uint64
+		keptRows, keptOld, keptNew := rows[:0:0], oldKeys[:0:0], newKeys[:0:0]
+		var keptChanged []bool
+		for i := range rows {
+			ok, nk := string(lockKey(oldKeys[i])), string(lockKey(newKeys[i]))
+			if ok != nk {
+				if occupied[nk] {
+					if !n.IgnoreErr {
+						return nil, dupError(t, newKeys[i])
+					}
+					skipped++
+					continue
+				}
+				delete(occupied, ok)
+				occupied[nk] = true
+			}
+			keptRows, keptOld = append(keptRows, rows[i]), append(keptOld, oldKeys[i])
+			keptNew = append(keptNew, newKeys[i])
+			keptChanged = append(keptChanged, rowChanged[i])
+		}
+		matched := uint64(len(rows))
+		rows, oldKeys, changed = keptRows, keptOld, 0
+		for _, c := range keptChanged {
+			if c {
+				changed++
+			}
+		}
+		if len(rows) == 0 {
+			return &mysql.Result{StatusMessage: fmt.Sprintf("Rows matched: %d  Changed: 0  Warnings: %d", matched, skipped), Warnings: uint16(skipped)}, nil
 		}
 		s.txWrites[t.Name] = t
 		// 1. the old versions go (tombstones in the branch)
@@ -1940,17 +2040,9 @@ func (s *Session) doUpdateKeys(x *rewrite.Ctx, n *ast.UpdateStmt, t *catalog.Tab
 		// 3. references to keys that moved: ON UPDATE CASCADE / SET NULL
 		// follow the key, RESTRICT refuses
 		var moves [][2]key
-		for i := range rows {
-			nk := make(key, np)
-			for j, pcol := range t.PK {
-				for ci, c := range t.Columns {
-					if strings.EqualFold(c, pcol) {
-						nk[j], _ = r.GetString(i, np+ci)
-					}
-				}
-			}
-			if strings.Join(nk, "\x00") != strings.Join(oldKeys[i], "\x00") {
-				moves = append(moves, [2]key{oldKeys[i], nk})
+		for i := range oldKeys {
+			if string(lockKey(keptNew[i])) != string(lockKey(oldKeys[i])) {
+				moves = append(moves, [2]key{oldKeys[i], keptNew[i]})
 			}
 		}
 		if err := s.cascadeKeyMoves(x, t, moves); err != nil {
@@ -1959,7 +2051,8 @@ func (s *Session) doUpdateKeys(x *rewrite.Ctx, n *ast.UpdateStmt, t *catalog.Tab
 		if err := s.applyParentFKsMode(x, t, 0, true); err != nil {
 			return nil, err
 		}
-		return &mysql.Result{AffectedRows: changed, StatusMessage: fmt.Sprintf("Rows matched: %d  Changed: %d  Warnings: 0", len(rows), changed)}, nil
+		return &mysql.Result{AffectedRows: changed, Warnings: uint16(skipped),
+			StatusMessage: fmt.Sprintf("Rows matched: %d  Changed: %d  Warnings: %d", matched, changed, skipped)}, nil
 	})
 }
 
@@ -2079,15 +2172,13 @@ func (s *Session) cascadeKeyMoves(x *rewrite.Ctx, t *catalog.Table, moves [][2]k
 // key - through the UPDATE path, with VALUES(col) bound to the row's values.
 func (s *Session) upsertMovingKeys(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table) (*mysql.Result, error) {
 	var assigns []string
+	var refs []*ast.ColumnName // columns of the INSERT's SELECT used by the update
 	for _, a := range n.OnDuplicate {
-		bad := ""
-		a.Expr.Accept(&colVisitor{fn: func(c *ast.ColumnName) {
-			if c.Table.O != "" && !strings.EqualFold(c.Table.O, t.Name) {
-				bad = c.Table.O + "." + c.Name.O
+		for _, c := range sourceRefs(a.Expr, t) {
+			if n.Select == nil {
+				return nil, mysql.NewError(mysql.ER_BAD_FIELD_ERROR, fmt.Sprintf("Unknown column '%s' in 'field list'", c.Name.O))
 			}
-		}})
-		if bad != "" {
-			return nil, rewrite.Unsupported("ON DUPLICATE KEY UPDATE changing a primary key with a reference to " + bad)
+			refs = append(refs, c)
 		}
 		txt, err := x.Restore(a)
 		if err != nil {
@@ -2095,9 +2186,28 @@ func (s *Session) upsertMovingKeys(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog
 		}
 		assigns = append(assigns, txt)
 	}
+	var refVals [][]ast.ExprNode
 	if n.Select != nil {
+		if len(refs) > 0 {
+			sel, ok := n.Select.(*ast.SelectStmt)
+			if !ok || sel.Fields == nil {
+				return nil, rewrite.Unsupported("ON DUPLICATE KEY UPDATE referring to columns of a set operation")
+			}
+			for i, c := range refs {
+				cc := *c
+				sel.Fields.Fields = append(sel.Fields.Fields, &ast.SelectField{
+					Expr: &ast.ColumnNameExpr{Name: &cc}, AsName: ast.NewCIStr(fmt.Sprintf("_bm_ref%d", i))})
+			}
+		}
 		if err := s.materializeSelect(x, n); err != nil {
 			return nil, err
+		}
+		if len(refs) > 0 {
+			for i, row := range n.Lists {
+				cut := len(row) - len(refs)
+				refVals = append(refVals, row[cut:])
+				n.Lists[i] = row[:cut]
+			}
 		}
 	}
 	if len(n.Columns) == 0 {
@@ -2115,7 +2225,7 @@ func (s *Session) upsertMovingKeys(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog
 	}
 	var affected uint64
 	var lastID uint64
-	for _, row := range n.Lists {
+	for ri, row := range n.Lists {
 		if len(row) != len(n.Columns) {
 			return nil, mysql.NewDefaultError(mysql.ER_WRONG_VALUE_COUNT_ON_ROW, 1)
 		}
@@ -2193,6 +2303,9 @@ func (s *Session) upsertMovingKeys(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog
 			vals[strings.ToLower(c.Name.O)] = row[i]
 		}
 		upd.Accept(&valuesBinder{vals: vals})
+		if refVals != nil {
+			upd.Accept(&refBinder{refs: refs, vals: refVals[ri]})
+		}
 		r, err := s.doUpdate(x, upd, sql, nil)
 		if err != nil {
 			return nil, err
@@ -2249,4 +2362,53 @@ func (s *Session) selectIgnoring(sql string) (*mysql.Result, error) {
 	}
 	defer s.be.Execute("DROP TEMPORARY TABLE IF EXISTS " + tmp)
 	return s.exec("SELECT * FROM "+tmp, false)
+}
+
+// sourceRefs: columns in an ON DUPLICATE KEY UPDATE expression that are not
+// the target table's (columns of the INSERT ... SELECT source).
+func sourceRefs(e ast.ExprNode, t *catalog.Table) []*ast.ColumnName {
+	var out []*ast.ColumnName
+	e.Accept(&odkuRefs{t: t, out: &out})
+	return out
+}
+
+type odkuRefs struct {
+	t   *catalog.Table
+	out *[]*ast.ColumnName
+}
+
+func (v *odkuRefs) Enter(n ast.Node) (ast.Node, bool) {
+	switch c := n.(type) {
+	case *ast.SubqueryExpr, *ast.ValuesExpr:
+		return n, true
+	case *ast.ColumnName:
+		if (c.Table.O != "" && !strings.EqualFold(c.Table.O, v.t.Name)) || (c.Table.O == "" && !v.t.HasColumn(c.Name.O)) {
+			*v.out = append(*v.out, c)
+		}
+	}
+	return n, false
+}
+func (v *odkuRefs) Leave(n ast.Node) (ast.Node, bool) { return n, true }
+
+// refBinder replaces source-column references with the row's values.
+type refBinder struct {
+	refs []*ast.ColumnName
+	vals []ast.ExprNode
+}
+
+func (v *refBinder) Enter(n ast.Node) (ast.Node, bool) {
+	if _, ok := n.(*ast.SubqueryExpr); ok {
+		return n, true
+	}
+	return n, false
+}
+func (v *refBinder) Leave(n ast.Node) (ast.Node, bool) {
+	if ce, ok := n.(*ast.ColumnNameExpr); ok {
+		for i, r := range v.refs {
+			if strings.EqualFold(r.Name.O, ce.Name.Name.O) && strings.EqualFold(r.Table.O, ce.Name.Table.O) {
+				return v.vals[i], true
+			}
+		}
+	}
+	return n, true
 }

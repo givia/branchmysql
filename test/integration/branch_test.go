@@ -972,6 +972,11 @@ func TestUpserts(t *testing.T) {
 	_, err = a.ExecContext(ctx, "INSERT INTO account (id, email) VALUES (3001, 'q') ON DUPLICATE KEY UPDATE id = 1")
 	expectErr(t, err, 1062)
 	expect(t, rows(t, a, "SELECT id FROM account WHERE email = 'copy-bob@x.com'"), "3001")
+	// The update may use the columns of the INSERT's SELECT.
+	affected("INSERT INTO account (id, email, visits) SELECT id, email, 0 FROM plain_copy p ON DUPLICATE KEY UPDATE visits = p.visits * 10", 4)
+	expect(t, rows(t, a, "SELECT id, visits FROM account WHERE id IN (200, 201) ORDER BY id"), "200|30", "201|40")
+	affected("INSERT INTO account (id, email) SELECT id, email FROM plain_copy p WHERE p.id = 200 ON DUPLICATE KEY UPDATE id = p.id + 5000", 2)
+	expect(t, rows(t, a, "SELECT id FROM account WHERE id IN (200, 5200)"), "5200")
 	expect(t, rows(t, integ, "SELECT COUNT(*) FROM account"), "2")
 }
 
@@ -1026,6 +1031,12 @@ func TestMultiTableDML(t *testing.T) {
 	affected("UPDATE IGNORE customer c SET name = 'Z' WHERE "+multi, 1) // id 5: one row
 	affected("DELETE IGNORE FROM c USING customer c WHERE "+multi, 1)
 	expect(t, rows(t, a, "SELECT id, name FROM customer ORDER BY id"), "1|Alice")
+
+	// Moving keys of one target, with values from the joined table.
+	affected("UPDATE orders o JOIN customer c ON o.customer_id = c.id SET o.id = o.id + c.id * 100 WHERE c.name = 'Alice'", 2)
+	expect(t, rows(t, a, "SELECT id FROM orders ORDER BY id"), "110", "111")
+	_, err = a.ExecContext(context.Background(), "UPDATE orders o, customer c SET o.id = 1, c.name = 'x' WHERE o.customer_id = c.id")
+	expectErr(t, err, 1235)
 }
 
 func TestSchemaChanges(t *testing.T) {
@@ -1683,11 +1694,21 @@ func TestPrimaryKeyUpdates(t *testing.T) {
 	affected("UPDATE customer SET id = 100 WHERE id = 1", 1)
 	expect(t, rows(t, a, "SELECT id, name FROM customer WHERE id IN (1, 100)"), "100|Alice")
 	expect(t, rows(t, integ, "SELECT id, name FROM customer WHERE id IN (1, 100)"), "1|Alice")
-	// Swapping keys in one statement.
-	affected("UPDATE customer SET id = CASE id WHEN 2 THEN 3 ELSE 2 END WHERE id IN (2, 3)", 2)
-	expect(t, rows(t, a, "SELECT id, name FROM customer WHERE id IN (2, 3) ORDER BY id"), "2|Carol", "3|Bob")
+	// Rows move one at a time, as in MySQL: a swap fails on the first row...
+	_, err := a.ExecContext(ctx, "UPDATE customer SET id = CASE id WHEN 2 THEN 3 ELSE 2 END WHERE id IN (2, 3)")
+	expectErr(t, err, 1062)
+	// ...ORDER BY decides the order.
+	affected("UPDATE customer SET id = id + 10 WHERE id IN (2, 3) ORDER BY id DESC", 2)
+	affected("UPDATE customer SET id = id - 10 WHERE id IN (12, 13)", 2)
+	expect(t, rows(t, a, "SELECT id, name FROM customer WHERE id IN (2, 3) ORDER BY id"), "2|Bob", "3|Carol")
+	_, err = a.ExecContext(ctx, "UPDATE customer SET id = id + 1 WHERE id IN (2, 3) ORDER BY id DESC")
+	expectErr(t, err, 1062) // 3 -> 4 (Dave)
+	// IGNORE skips the rows whose new key is taken.
+	affected("UPDATE IGNORE customer SET id = id + 1 WHERE id IN (3, 5)", 1)
+	expect(t, rows(t, a, "SELECT id FROM customer WHERE id BETWEEN 2 AND 6 ORDER BY id"), "2", "3", "4", "6")
+	affected("UPDATE customer SET id = 5 WHERE id = 6", 1)
 	// Moving onto an existing key.
-	_, err := a.ExecContext(ctx, "UPDATE customer SET id = 4 WHERE id = 5")
+	_, err = a.ExecContext(ctx, "UPDATE customer SET id = 4 WHERE id = 5")
 	expectErr(t, err, 1062)
 	expect(t, rows(t, a, "SELECT name FROM customer WHERE id = 5"), "Eve")
 	// Left to right: later assignments see the new key.
@@ -1714,8 +1735,8 @@ func TestPrimaryKeyUpdates(t *testing.T) {
 	expect(t, rows(t, integ, "SELECT id, cat_id FROM item ORDER BY id"), "100|1", "101|1", "102|2")
 	mustExec(t, a, "UPDATE cat SET id = id + 10")
 	expect(t, rows(t, a, "SELECT cat_id, COUNT(*) FROM item GROUP BY cat_id ORDER BY cat_id"), "12|1", "17|2")
-	mustExec(t, a, "UPDATE cat SET id = CASE id WHEN 12 THEN 17 ELSE 12 END") // swap
-	expect(t, rows(t, a, "SELECT cat_id, COUNT(*) FROM item GROUP BY cat_id ORDER BY cat_id"), "12|2", "17|1")
+	mustExec(t, a, "UPDATE cat SET id = CASE id WHEN 12 THEN 30 ELSE 12 END ORDER BY id") // 12 -> 30, then 17 -> 12
+	expect(t, rows(t, a, "SELECT cat_id, COUNT(*) FROM item GROUP BY cat_id ORDER BY cat_id"), "12|2", "30|1")
 }
 
 func TestLockTables(t *testing.T) {
