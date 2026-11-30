@@ -991,9 +991,57 @@ func (s *Session) execRelaxedGroupBy(sql string, binary bool) (*mysql.Result, er
 	return r, err
 }
 
+// groupByErrorIsReal decides whether an ONLY_FULL_GROUP_BY error of a
+// rewritten query is the application's own: the original statement is
+// prepared against temporary tables with the logical definitions (same
+// columns, logical primary and unique keys) that shadow the branched tables.
+func (s *Session) groupByErrorIsReal(orig string, tables []*catalog.Table) bool {
+	var made []string
+	defer func() {
+		for _, n := range made {
+			_, _ = s.be.Execute("DROP TEMPORARY TABLE IF EXISTS " + n)
+		}
+	}()
+	seen := map[string]bool{}
+	for _, t := range tables {
+		if seen[t.Name] {
+			continue
+		}
+		seen[t.Name] = true
+		name := catalog.QuoteIdent(s.p.cat.DB) + "." + catalog.QuoteIdent(t.Name)
+		keep, err := s.logicalBody(t)
+		if err != nil {
+			s.logf("group by check: %v", err)
+			return false
+		}
+		ddl := "CREATE TEMPORARY TABLE " + name + " (\n" + strings.Join(keep, "\n")
+		if _, err := s.be.Execute(ddl); err != nil {
+			s.logf("group by check: %v", err)
+			return false
+		}
+		made = append(made, name)
+	}
+	st, err := s.be.Prepare(orig)
+	s.logf("group by check: %v", err)
+	if err != nil {
+		return isGroupByStrictness(err)
+	}
+	st.Close()
+	return false
+}
+
 // generic rewrites read positions and runs the statement.
 func (s *Session) generic(x *rewrite.Ctx, st ast.StmtNode, sql string, args []any, binary bool) (*mysql.Result, error) {
 	rewrite.PreserveFieldNames(st)
+	var tables []*catalog.Table
+	plain := true // only branched tables and ordinary ones (no logical views)
+	for _, tn := range rewrite.TableNames(st) {
+		if t := x.ManagedTable(tn); t != nil {
+			tables = append(tables, t)
+		} else if x.LogicalView(tn) != nil {
+			plain = false
+		}
+	}
 	res, err := x.Rewrite(st)
 	if err != nil {
 		return nil, err
@@ -1007,6 +1055,9 @@ func (s *Session) generic(x *rewrite.Ctx, st ast.StmtNode, sql string, args []an
 	}
 	r, err := s.exec(out, binary)
 	if err != nil && isGroupByStrictness(err) && strings.Contains(s.sqlMode, "ONLY_FULL_GROUP_BY") {
+		if plain && s.groupByErrorIsReal(sql, tables) {
+			return nil, err
+		}
 		r, err = s.execRelaxedGroupBy(out, binary)
 	}
 	if err == nil {

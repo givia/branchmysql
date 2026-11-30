@@ -148,35 +148,9 @@ func (s *Session) doCreateLike(x *rewrite.Ctx, n *ast.CreateTableStmt, src *cata
 	if err := s.ddlPrologue(); err != nil {
 		return nil, err
 	}
-	r, err := s.showCreateTable("SHOW CREATE TABLE "+catalog.QuoteIdent(s.p.cat.DB)+"."+catalog.QuoteIdent(src.Name), src)
+	keep, err := s.logicalBody(src)
 	if err != nil {
 		return nil, err
-	}
-	// The rebuilt result holds raw rows only (what is sent to clients).
-	if len(r.RowDatas) != 1 {
-		return nil, fmt.Errorf("internal: SHOW CREATE TABLE %s returned %d rows", src.Name, len(r.RowDatas))
-	}
-	vals, err := r.RowDatas[0].Parse(r.Fields, false, nil)
-	if err != nil {
-		return nil, err
-	}
-	ddl := string(vals[col(r, "Create Table")].AsString())
-	lines := strings.Split(ddl, "\n")
-	var keep []string
-	for _, l := range lines[1:] {
-		if strings.HasPrefix(strings.TrimSpace(l), "CONSTRAINT ") && strings.Contains(l, "FOREIGN KEY") {
-			continue
-		}
-		keep = append(keep, l)
-	}
-	// Fix the trailing comma of the last column/key line.
-	for i := len(keep) - 1; i >= 0; i-- {
-		if strings.HasPrefix(keep[i], ")") {
-			if i > 0 {
-				keep[i-1] = strings.TrimSuffix(keep[i-1], ",")
-			}
-			break
-		}
 	}
 	head := "CREATE "
 	if n.TemporaryKeyword != ast.TemporaryNone {
@@ -291,4 +265,40 @@ func (s *Session) usesLogicalView(x *rewrite.Ctx, st ast.Node) bool {
 		}
 	}
 	return false
+}
+
+// logicalBody returns the lines after "CREATE TABLE name (" of a branched
+// table's application-level definition, foreign keys left out.
+func (s *Session) logicalBody(src *catalog.Table) ([]string, error) {
+	r, err := s.showCreateTable("SHOW CREATE TABLE "+catalog.QuoteIdent(s.p.cat.DB)+"."+catalog.QuoteIdent(src.Name), src)
+	if err != nil {
+		return nil, err
+	}
+	// The rebuilt result holds raw rows only (what is sent to clients).
+	if len(r.RowDatas) != 1 {
+		return nil, fmt.Errorf("internal: SHOW CREATE TABLE %s returned %d rows", src.Name, len(r.RowDatas))
+	}
+	vals, err := r.RowDatas[0].Parse(r.Fields, false, nil)
+	if err != nil {
+		return nil, err
+	}
+	ddl := string(vals[col(r, "Create Table")].AsString())
+	lines := strings.Split(ddl, "\n")
+	var keep []string
+	for _, l := range lines[1:] {
+		if strings.HasPrefix(strings.TrimSpace(l), "CONSTRAINT ") && strings.Contains(l, "FOREIGN KEY") {
+			continue
+		}
+		keep = append(keep, l)
+	}
+	// Fix the trailing comma of the last column/key line.
+	for i := len(keep) - 1; i >= 0; i-- {
+		if strings.HasPrefix(keep[i], ")") {
+			if i > 0 {
+				keep[i-1] = strings.TrimSuffix(keep[i-1], ",")
+			}
+			break
+		}
+	}
+	return keep, nil
 }

@@ -556,6 +556,12 @@ func TestUnsupportedIsExplicit(t *testing.T) {
 	// ...but a genuinely ambiguous query on unmanaged tables is still rejected by MySQL.
 	_, err = a.ExecContext(ctx, "SELECT msg, COUNT(*) FROM audit_log GROUP BY id DIV 2")
 	expectErr(t, err, 1055)
+	// ...and so is one on branched tables (checked against the logical schema).
+	_, err = a.ExecContext(ctx, "SELECT c.name, COUNT(*) FROM customer c GROUP BY c.city")
+	expectErr(t, err, 1055)
+	_, err = a.ExecContext(ctx, "SELECT (SELECT COUNT(*) FROM orders o WHERE o.customer_id = c.id) FROM customer c GROUP BY c.city")
+	expectErr(t, err, 1055)
+	expect(t, rows(t, a, "SELECT city, COUNT(*) FROM customer WHERE city IN ('Delft', 'Utrecht') GROUP BY city ORDER BY city"), "Delft|1", "Utrecht|1")
 
 	// SHOW WARNINGS describes the user's statement, not the proxy's COMMIT.
 	mustExec(t, a, "SET SESSION sql_mode = ''")
