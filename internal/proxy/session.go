@@ -213,7 +213,7 @@ func (s *Session) refreshSQLMode() error {
 }
 
 func (s *Session) ctx() *rewrite.Ctx {
-	return &rewrite.Ctx{Cat: s.p.cat, CurrentDB: s.db, Chain: s.chain, Opts: s.opts, Parser: s.parser, NoBackslash: s.noBackslash}
+	return &rewrite.Ctx{Cat: s.p.cat, CurrentDB: s.db, Chain: s.chain, Opts: s.opts, Parser: s.parser, NoBackslash: s.noBackslash, InfoSchema: s.infoSchema}
 }
 
 func (s *Session) updateStatus() {
@@ -483,6 +483,11 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 		}
 		return s.doDelete(x, n, sql, args)
 	case *ast.ExplainStmt:
+		if show, ok := n.Stmt.(*ast.ShowStmt); ok { // DESCRIBE t
+			if r, ok, err := s.introspect(x, show, sql, binary); ok {
+				return r, err
+			}
+		}
 		switch n.Stmt.(type) {
 		case *ast.SelectStmt, *ast.SetOprStmt, *ast.ShowStmt:
 			// Restoring an ExplainStmt adds TiDB's FORMAT = 'row', which MySQL
@@ -543,6 +548,9 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 				return s.simple([]string{"@@session.warning_count"}, [][]any{{int64(s.lastWarnings.RowNumber())}})
 			}
 			return s.lastWarnings, nil
+		}
+		if r, ok, err := s.introspect(x, n, sql, binary); ok {
+			return r, err
 		}
 		return s.passthrough(sql, args, binary)
 	}

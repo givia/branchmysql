@@ -70,6 +70,41 @@ type Table struct {
 	Uniques []*UniqueKey
 	// FKs are the table's logical foreign keys (this table is the child).
 	FKs []*ForeignKey
+	// IndexDefs holds each secondary index's columns as the application
+	// defined them ("col" or "col(len)"), before the branch layout was added.
+	IndexDefs map[string][]string
+}
+
+func encodeIndexDefs(m map[string][]string) string {
+	var names []string
+	for n := range m {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	var parts []string
+	for _, n := range names {
+		parts = append(parts, n+":"+strings.Join(m[n], "|"))
+	}
+	return strings.Join(parts, ";")
+}
+
+func decodeIndexDefs(s string) map[string][]string {
+	m := map[string][]string{}
+	for _, part := range strings.Split(s, ";") {
+		name, cols, ok := strings.Cut(part, ":")
+		if ok && name != "" {
+			m[name] = strings.Split(cols, "|")
+		}
+	}
+	return m
+}
+
+// IndexPart renders an index column ("col" or "col(len)") as SQL.
+func IndexPart(p string) string {
+	if i := strings.Index(p, "("); i > 0 {
+		return QuoteIdent(p[:i]) + p[i:]
+	}
+	return QuoteIdent(p)
 }
 
 // ForeignKey is a logical foreign key of a child table (RESTRICT / NO ACTION).
@@ -269,8 +304,9 @@ func (c *Catalog) Bootstrap(conn *client.Conn) error {
 			id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
 			name VARCHAR(64) NOT NULL,
 			pk_columns VARCHAR(1024) NOT NULL,
-			unique_keys VARCHAR(4096) NOT NULL DEFAULT '',
-			foreign_keys VARCHAR(4096) NOT NULL DEFAULT '',
+			unique_keys TEXT NULL,
+			foreign_keys TEXT NULL,
+			index_defs TEXT NULL,
 			managed_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
 			UNIQUE KEY name_uq (name)
 		) ENGINE=InnoDB`,
@@ -292,13 +328,13 @@ func (c *Catalog) Bootstrap(conn *client.Conn) error {
 	if meta == "" {
 		meta = c.DB
 	}
-	for _, col := range []string{"unique_keys", "foreign_keys"} {
+	for _, col := range []string{"unique_keys", "foreign_keys", "index_defs"} {
 		r, err := conn.Execute(`SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?`, meta, TablesTable, col)
 		if err != nil {
 			return err
 		}
 		if n, _ := r.GetInt(0, 0); n == 0 {
-			if _, err := conn.Execute(`ALTER TABLE ` + c.T(TablesTable) + ` ADD COLUMN ` + col + ` VARCHAR(4096) NOT NULL DEFAULT ''`); err != nil {
+			if _, err := conn.Execute(`ALTER TABLE ` + c.T(TablesTable) + ` ADD COLUMN ` + col + ` TEXT NULL`); err != nil {
 				return err
 			}
 		}
@@ -311,7 +347,7 @@ func (c *Catalog) Load(conn *client.Conn) error {
 	if err := c.loadBranches(conn); err != nil {
 		return err
 	}
-	r, err := conn.Execute(`SELECT id, name, pk_columns, unique_keys, foreign_keys FROM ` + c.T(TablesTable))
+	r, err := conn.Execute(`SELECT id, name, pk_columns, IFNULL(unique_keys, ''), IFNULL(foreign_keys, ''), IFNULL(index_defs, '') FROM ` + c.T(TablesTable))
 	if err != nil {
 		return err
 	}
@@ -328,6 +364,8 @@ func (c *Catalog) Load(conn *client.Conn) error {
 		t.ID = id
 		fks, _ := r.GetString(i, 4)
 		t.FKs = decodeFKs(fks)
+		defs, _ := r.GetString(i, 5)
+		t.IndexDefs = decodeIndexDefs(defs)
 		tables[name] = t
 	}
 	c.mu.Lock()
@@ -843,9 +881,17 @@ func (c *Catalog) ManageTable(conn *client.Conn, name string) error {
 		// InnoDB needs an index whose first column is the AUTO_INCREMENT column.
 		alters = append(alters, fmt.Sprintf("ADD KEY `_bm_autoinc` (%s)", QuoteIdent(autoInc)))
 	}
+	idxDefs := map[string][]string{}
 	for _, ix := range indexes {
 		if ix.name == "PRIMARY" {
 			continue
+		}
+		for _, col := range ix.columns {
+			name, rest := col, ""
+			if i := strings.LastIndex(col, "`("); i > 0 {
+				name, rest = col[:i+1], col[i+1:]
+			}
+			idxDefs[ix.name] = append(idxDefs[ix.name], unquoteIdent(name)+rest)
 		}
 		cols := []string{QuoteIdent(ColBranch)}
 		cols = append(cols, ix.columns...)
@@ -868,7 +914,7 @@ func (c *Catalog) ManageTable(conn *client.Conn, name string) error {
 		qn, QuoteIdent(ColBranch), QuoteIdent(ColRevision))); err != nil {
 		return err
 	}
-	if _, err := conn.Execute(fmt.Sprintf("INSERT INTO %s (name, pk_columns, unique_keys) VALUES (?, ?, ?)", c.T(TablesTable)), name, strings.Join(pk, ","), encodeUniques(uniques)); err != nil {
+	if _, err := conn.Execute(fmt.Sprintf("INSERT INTO %s (name, pk_columns, unique_keys, index_defs) VALUES (?, ?, ?, ?)", c.T(TablesTable)), name, strings.Join(pk, ","), encodeUniques(uniques), encodeIndexDefs(idxDefs)); err != nil {
 		return err
 	}
 	return c.Load(conn)
@@ -943,9 +989,9 @@ func (c *Catalog) AllBranches() []*Branch {
 
 // SetConstraints stores a managed table's logical UNIQUE keys and foreign
 // keys (after DDL) and reloads the catalog.
-func (c *Catalog) SetConstraints(conn *client.Conn, table string, us []*UniqueKey, fks []*ForeignKey) error {
-	if _, err := conn.Execute(fmt.Sprintf("UPDATE %s SET unique_keys = ?, foreign_keys = ? WHERE name = ?", c.T(TablesTable)),
-		encodeUniques(us), encodeFKs(fks), table); err != nil {
+func (c *Catalog) SetConstraints(conn *client.Conn, table string, us []*UniqueKey, fks []*ForeignKey, idx map[string][]string) error {
+	if _, err := conn.Execute(fmt.Sprintf("UPDATE %s SET unique_keys = ?, foreign_keys = ?, index_defs = ? WHERE name = ?", c.T(TablesTable)),
+		encodeUniques(us), encodeFKs(fks), encodeIndexDefs(idx), table); err != nil {
 		return err
 	}
 	return c.Load(conn)

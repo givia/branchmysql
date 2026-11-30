@@ -34,6 +34,10 @@ type Ctx struct {
 
 	// MetaTable is the table behind MetaViewName (set for generated SQL).
 	MetaTable *catalog.Table
+
+	// InfoSchema, when set, returns a replacement SELECT for an
+	// information_schema table (lower-case name), or "" to leave it.
+	InfoSchema func(table string) string
 }
 
 // Unsupported builds the error returned for SQL the PoC refuses to run.
@@ -150,6 +154,21 @@ func (v *visitor) Enter(n ast.Node) (ast.Node, bool) {
 		tn, ok := n.Source.(*ast.TableName)
 		if !ok {
 			return n, false
+		}
+		if tn.Schema.L == "information_schema" && v.x.InfoSchema != nil {
+			if sql := v.x.InfoSchema(tn.Name.L); sql != "" {
+				stmt, err := v.x.ParseOne(sql)
+				if err != nil {
+					v.err = fmt.Errorf("internal: parse information_schema view: %w", err)
+					return n, true
+				}
+				if n.AsName.L == "" {
+					n.AsName = tn.Name
+				}
+				n.Source = stmt.(ast.ResultSetNode)
+				v.res.Changed = true
+				return n, true
+			}
 		}
 		var t *catalog.Table
 		meta := false

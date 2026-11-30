@@ -147,6 +147,7 @@ func (s *Session) doAlter(x *rewrite.Ctx, n *ast.AlterTableStmt, t *catalog.Tabl
 	refs := s.p.cat.Children(t.Name)
 	uniques := append([]*catalog.UniqueKey{}, t.Uniques...)
 	fks := append([]*catalog.ForeignKey{}, t.FKs...)
+	idx := copyDefs(t.IndexDefs)
 	var added []*catalog.UniqueKey
 	renameTo := ""
 	refuse := func(what string) (*mysql.Result, error) { return nil, rewrite.Unsupported(what + " on branched tables") }
@@ -217,6 +218,7 @@ func (s *Session) doAlter(x *rewrite.Ctx, n *ast.AlterTableStmt, t *catalog.Tabl
 			c := sp.Constraint
 			switch c.Tp {
 			case ast.ConstraintKey, ast.ConstraintIndex:
+				idx[indexName(c.Name, c.Keys)] = partDefs(c.Keys)
 				parts, err := branchIndexParts(t, c.Keys)
 				if err != nil {
 					return nil, err
@@ -227,6 +229,7 @@ func (s *Session) doAlter(x *rewrite.Ctx, n *ast.AlterTableStmt, t *catalog.Tabl
 				if err != nil {
 					return nil, err
 				}
+				idx[u.Name] = partDefs(c.Keys)
 				parts, err := branchIndexParts(t, c.Keys)
 				if err != nil {
 					return nil, err
@@ -248,7 +251,12 @@ func (s *Session) doAlter(x *rewrite.Ctx, n *ast.AlterTableStmt, t *catalog.Tabl
 				}
 			}
 			uniques = removeUnique(uniques, sp.Name)
+			delete(idx, sp.Name)
 		case ast.AlterTableRenameIndex:
+			if d, ok := idx[sp.FromKey.O]; ok {
+				delete(idx, sp.FromKey.O)
+				idx[sp.ToKey.O] = d
+			}
 			if u := findUnique(uniques, sp.FromKey.O); u != nil {
 				nu := *u
 				nu.Name = sp.ToKey.O
@@ -301,7 +309,38 @@ func (s *Session) doAlter(x *rewrite.Ctx, n *ast.AlterTableStmt, t *catalog.Tabl
 		}
 		name = renameTo
 	}
-	return r, s.p.cat.SetConstraints(s.be, name, uniques, fks)
+	return r, s.p.cat.SetConstraints(s.be, name, uniques, fks, idx)
+}
+
+func copyDefs(m map[string][]string) map[string][]string {
+	out := map[string][]string{}
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+// partDefs records index columns as the application wrote them.
+func partDefs(parts []*ast.IndexPartSpecification) []string {
+	var out []string
+	for _, p := range parts {
+		if p.Column == nil {
+			continue
+		}
+		d := p.Column.Name.O
+		if p.Length > 0 {
+			d += fmt.Sprintf("(%d)", p.Length)
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
+func indexName(name string, parts []*ast.IndexPartSpecification) string {
+	if name != "" || len(parts) == 0 || parts[0].Column == nil {
+		return name
+	}
+	return parts[0].Column.Name.O
 }
 
 func findUnique(us []*catalog.UniqueKey, name string) *catalog.UniqueKey {
@@ -330,6 +369,8 @@ func (s *Session) doCreateIndex(x *rewrite.Ctx, n *ast.CreateIndexStmt, t *catal
 		return nil, err
 	}
 	uniques := append([]*catalog.UniqueKey{}, t.Uniques...)
+	idx := copyDefs(t.IndexDefs)
+	idx[n.IndexName] = partDefs(n.IndexPartSpecifications)
 	switch n.KeyType {
 	case ast.IndexKeyTypeNone:
 	case ast.IndexKeyTypeUnique:
@@ -354,7 +395,7 @@ func (s *Session) doCreateIndex(x *rewrite.Ctx, n *ast.CreateIndexStmt, t *catal
 	if err != nil {
 		return nil, err
 	}
-	return r, s.p.cat.SetConstraints(s.be, t.Name, uniques, t.FKs)
+	return r, s.p.cat.SetConstraints(s.be, t.Name, uniques, t.FKs, idx)
 }
 
 func (s *Session) doDropIndex(x *rewrite.Ctx, n *ast.DropIndexStmt, t *catalog.Table) (*mysql.Result, error) {
@@ -373,7 +414,9 @@ func (s *Session) doDropIndex(x *rewrite.Ctx, n *ast.DropIndexStmt, t *catalog.T
 	if err != nil {
 		return nil, err
 	}
-	return r, s.p.cat.SetConstraints(s.be, t.Name, removeUnique(t.Uniques, n.IndexName), t.FKs)
+	idx := copyDefs(t.IndexDefs)
+	delete(idx, n.IndexName)
+	return r, s.p.cat.SetConstraints(s.be, t.Name, removeUnique(t.Uniques, n.IndexName), t.FKs, idx)
 }
 
 func (s *Session) doRenameTables(x *rewrite.Ctx, n *ast.RenameTableStmt) (*mysql.Result, error) {

@@ -1055,3 +1055,62 @@ func TestSchemaChanges(t *testing.T) {
 	expect(t, rows(t, a, "SELECT amount FROM orders WHERE id = 10"), "1")
 	expect(t, rows(t, integ, "BRANCH TABLES"), "customer|1|id|id", "orders|2|id|NULL")
 }
+
+func TestIntrospection(t *testing.T) {
+	e := newEnv(t, "bm_intro", defaultOpts(), []string{
+		`CREATE TABLE customer (id INT NOT NULL AUTO_INCREMENT, name VARCHAR(50) NOT NULL, email VARCHAR(80) NOT NULL,
+			city VARCHAR(40) NULL, PRIMARY KEY (id), UNIQUE KEY email_uq (email), KEY by_city (city, name(10)))`,
+		`CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT NOT NULL,
+			CONSTRAINT fk_cust FOREIGN KEY (customer_id) REFERENCES customer (id))`,
+	})
+	integ := e.conn(t, "")
+	mustExec(t, integ, "BRANCH MANAGE customer orders")
+	mustExec(t, integ, "BRANCH CREATE A")
+	a := e.conn(t, "A")
+
+	expect(t, rows(t, a, "SHOW COLUMNS FROM customer"),
+		"id|int|NO|PRI|NULL|auto_increment", "name|varchar(50)|NO||NULL|", "email|varchar(80)|NO|UNI|NULL|", "city|varchar(40)|YES|MUL|NULL|")
+	expect(t, columns(t, a, "DESCRIBE customer"), "Field", "Type", "Null", "Key", "Default", "Extra")
+	expect(t, rows(t, a, "SELECT Field FROM (SELECT 1) x JOIN (SELECT 'via-select' AS Field) y"), "via-select")
+	if got := rows(t, a, "DESCRIBE customer"); len(got) != 4 {
+		t.Fatalf("DESCRIBE: %q", got)
+	}
+
+	var idx []string
+	for _, r := range rows(t, a, "SHOW INDEX FROM customer") {
+		f := strings.Split(r, "|")
+		idx = append(idx, f[2]+"|"+f[3]+"|"+f[4]+"|"+f[1]) // name|seq|column|non_unique
+	}
+	expectSet(t, idx, "PRIMARY|1|id|0", "email_uq|1|email|0", "by_city|1|city|1", "by_city|2|name|1")
+
+	ddl := rows(t, a, "SHOW CREATE TABLE customer")[0]
+	for _, want := range []string{"PRIMARY KEY (`id`)", "UNIQUE KEY `email_uq` (`email`)", "KEY `by_city` (`city`,`name`(10))"} {
+		if !strings.Contains(ddl, want) {
+			t.Fatalf("SHOW CREATE TABLE lacks %q:\n%s", want, ddl)
+		}
+	}
+	if strings.Contains(ddl, "branch_id") || strings.Contains(ddl, "_bm_") || strings.Contains(ddl, "revision") {
+		t.Fatalf("SHOW CREATE TABLE exposes internals:\n%s", ddl)
+	}
+	oddl := rows(t, a, "SHOW CREATE TABLE orders")[0]
+	if !strings.Contains(oddl, "CONSTRAINT `fk_cust` FOREIGN KEY (`customer_id`) REFERENCES `customer` (`id`)") {
+		t.Fatalf("SHOW CREATE TABLE lacks the foreign key:\n%s", oddl)
+	}
+	// The DDL is valid: it recreates the original table.
+	mustExec(t, e.backend, "CREATE DATABASE IF NOT EXISTS bm_intro_copy")
+	mustExec(t, e.backend, "DROP TABLE IF EXISTS bm_intro_copy.customer")
+	mustExec(t, e.backend, "USE bm_intro_copy")
+	mustExec(t, e.backend, strings.SplitN(ddl, "|", 2)[1])
+	mustExec(t, e.backend, "USE bm_intro")
+
+	expect(t, rows(t, a, "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'customer' ORDER BY ORDINAL_POSITION"),
+		"id", "name", "email", "city")
+	expect(t, rows(t, a, "SELECT INDEX_NAME, COLUMN_NAME, NON_UNIQUE FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'customer' ORDER BY INDEX_NAME, SEQ_IN_INDEX"),
+		"by_city|city|1", "by_city|name|1", "email_uq|email|1", "PRIMARY|id|0")
+	expect(t, rows(t, a, "SELECT CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('customer', 'orders') ORDER BY TABLE_NAME, CONSTRAINT_NAME"),
+		"email_uq|email|NULL", "PRIMARY|id|NULL", "fk_cust|customer_id|customer", "PRIMARY|id|NULL")
+	expect(t, rows(t, a, "SELECT CONSTRAINT_NAME, CONSTRAINT_TYPE FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('customer', 'orders') ORDER BY TABLE_NAME, CONSTRAINT_NAME"),
+		"email_uq|UNIQUE", "PRIMARY|PRIMARY KEY", "fk_cust|FOREIGN KEY", "PRIMARY|PRIMARY KEY")
+	expect(t, rows(t, a, "SELECT CONSTRAINT_NAME, UNIQUE_CONSTRAINT_NAME, REFERENCED_TABLE_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = DATABASE()"),
+		"fk_cust|PRIMARY|customer")
+}
