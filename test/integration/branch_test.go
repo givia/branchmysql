@@ -473,8 +473,6 @@ func TestUnsupportedIsExplicit(t *testing.T) {
 	ctx := context.Background()
 	for _, q := range []string{
 		"UPDATE customer SET id = 99 WHERE id = 1",
-		"UPDATE customer c JOIN orders o ON o.customer_id = c.id SET c.city = 'x'",
-		"DELETE c FROM customer c JOIN orders o ON o.customer_id = c.id",
 		"SELECT * FROM customer c JOIN orders o ON o.customer_id = c.id FOR UPDATE",
 		"SELECT * FROM customer WHERE id = 1 FOR UPDATE NOWAIT",
 		"SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
@@ -957,4 +955,48 @@ func TestUpserts(t *testing.T) {
 	mustExec(t, a, "INSERT INTO account (id, email, visits) SELECT id + 1000, CONCAT('copy-', email), visits FROM account WHERE id = 1")
 	expect(t, rows(t, a, "SELECT email FROM account WHERE id = 1001"), "copy-bob@x.com")
 	expect(t, rows(t, integ, "SELECT COUNT(*) FROM account"), "2")
+}
+
+func TestMultiTableDML(t *testing.T) {
+	e := newEnv(t, "bm_multidml", defaultOpts(), append(append([]string{}, shopSchema...),
+		`CREATE TABLE region_note (city VARCHAR(100) PRIMARY KEY, note VARCHAR(50))`,
+		`INSERT INTO region_note VALUES ('Amsterdam', 'capital'), ('Delft', 'tiles')`,
+	), "customer", "orders")
+	integ := e.conn(t, "")
+	mustExec(t, integ, "BRANCH CREATE A")
+	a := e.conn(t, "A")
+	affected := func(q string, want int64) {
+		t.Helper()
+		r := mustExec(t, a, q)
+		if n, _ := r.RowsAffected(); n != want {
+			t.Fatalf("%s: affected %d, want %d", q, n, want)
+		}
+	}
+
+	// UPDATE one branched table from a join with another.
+	affected("UPDATE customer c JOIN orders o ON o.customer_id = c.id SET c.city = 'Buyer' WHERE o.amount >= 70", 2)
+	expect(t, rows(t, a, "SELECT id FROM customer WHERE city = 'Buyer' ORDER BY id"), "1", "3")
+	expect(t, rows(t, integ, "SELECT COUNT(*) FROM customer WHERE city = 'Buyer'"), "0")
+	// UPDATE two branched tables at once, from an unbranched one.
+	affected("UPDATE customer c JOIN orders o ON o.customer_id = c.id JOIN region_note r ON r.city = 'Delft' SET c.name = CONCAT(c.name, '*'), o.amount = o.amount + 1 WHERE c.id = 5", 2)
+	expect(t, rows(t, a, "SELECT c.name, o.amount FROM customer c JOIN orders o ON o.customer_id = c.id WHERE c.id = 5"), "Eve*|21")
+	// Comma join, unqualified column that only one table has.
+	affected("UPDATE customer, orders SET amount = 0 WHERE orders.customer_id = customer.id AND customer.name = 'Carol'", 1)
+	// A self-join: the target is written, the other side is read.
+	affected("UPDATE customer c JOIN customer d ON d.id = c.id + 1 SET c.city = d.city WHERE c.id = 3", 1)
+	expect(t, rows(t, a, "SELECT city FROM customer WHERE id = 3"), "Delft")
+	// Unbranched target, branched source: plain read rewrite.
+	mustExec(t, a, "UPDATE region_note r JOIN customer c ON c.city = r.city SET r.note = 'has customers'")
+
+	// Multi-table DELETE: tombstones in the branch only.
+	affected("DELETE o FROM orders o JOIN customer c ON c.id = o.customer_id WHERE c.name LIKE 'Eve%'", 1)
+	affected("DELETE c, o FROM customer c JOIN orders o ON o.customer_id = c.id WHERE c.id = 3", 2)
+	affected("DELETE FROM c USING customer c LEFT JOIN orders o ON o.customer_id = c.id WHERE o.id IS NULL AND c.id IN (2, 4)", 2)
+	expect(t, rows(t, a, "SELECT id FROM customer ORDER BY id"), "1", "5")
+	expect(t, rows(t, a, "SELECT id FROM orders ORDER BY id"), "10", "11")
+	expect(t, rows(t, integ, "SELECT COUNT(*) FROM customer"), "5")
+	expect(t, rows(t, integ, "SELECT COUNT(*) FROM orders"), "4")
+
+	_, err := a.ExecContext(context.Background(), "DELETE c, r FROM customer c JOIN region_note r ON r.city = c.city")
+	expectErr(t, err, 1235) // branched and unbranched targets together
 }

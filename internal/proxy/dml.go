@@ -332,7 +332,7 @@ func (s *Session) doUpdate(x *rewrite.Ctx, n *ast.UpdateStmt, sql string, args [
 	ts, tn := tableSourceOf(n.TableRefs)
 	if tn == nil || n.MultipleTable {
 		if n.TableRefs != nil && directManaged(x, n.TableRefs.TableRefs) {
-			return nil, rewrite.Unsupported("multi-table UPDATE involving branched tables")
+			return s.doUpdateMulti(x, n)
 		}
 		return s.generic(x, n, sql, args, false)
 	}
@@ -401,7 +401,7 @@ func (s *Session) doDelete(x *rewrite.Ctx, n *ast.DeleteStmt, sql string, args [
 	ts, tn := tableSourceOf(n.TableRefs)
 	if tn == nil || n.IsMultiTable {
 		if n.TableRefs != nil && directManaged(x, n.TableRefs.TableRefs) {
-			return nil, rewrite.Unsupported("multi-table DELETE involving branched tables")
+			return s.doDeleteMulti(x, n)
 		}
 		return s.generic(x, n, sql, args, false)
 	}
@@ -1296,4 +1296,305 @@ func (s *Session) checkParentFKs(x *rewrite.Ctx, t *catalog.Table) error {
 		}
 	}
 	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Multi-table UPDATE / DELETE
+
+type source struct {
+	ts    *ast.TableSource
+	tn    *ast.TableName
+	alias string
+	t     *catalog.Table // nil: not branched
+}
+
+func collectSources(x *rewrite.Ctx, n ast.ResultSetNode, out *[]*source) {
+	switch v := n.(type) {
+	case *ast.Join:
+		collectSources(x, v.Left, out)
+		if v.Right != nil {
+			collectSources(x, v.Right, out)
+		}
+	case *ast.TableSource:
+		if tn, ok := v.Source.(*ast.TableName); ok {
+			*out = append(*out, &source{ts: v, tn: tn, alias: aliasOf(v, tn), t: x.ManagedTable(tn)})
+		}
+	}
+}
+
+// multiTarget is one branched table a multi-table statement writes.
+type multiTarget struct {
+	*source
+	keys []key
+	chk  writeChecks
+}
+
+// prepareTargets finds, locks and copies up the rows each branched target
+// will write; restrictions then limit the native statement to those rows.
+func (s *Session) prepareTargets(x *rewrite.Ctx, targets []*multiTarget, join, where string) ([]string, error) {
+	var restrictions []string
+	for _, tg := range targets {
+		var cols []string
+		for _, p := range tg.t.PK {
+			cols = append(cols, q(tg.alias)+"."+q(p))
+		}
+		keys, err := s.queryKeys(x, fmt.Sprintf("SELECT DISTINCT %s FROM %s%s", strings.Join(cols, ", "), join, where))
+		if err != nil {
+			return nil, err
+		}
+		tg.keys = keys
+		a := q(tg.alias)
+		if len(keys) == 0 {
+			restrictions = append(restrictions, "FALSE")
+			continue
+		}
+		if err := s.lockKeys(tg.t, keys); err != nil {
+			return nil, err
+		}
+		s.txWrites[tg.t.Name] = tg.t
+		if err := s.copyUp(x, tg.t, tg.alias, keys, ""); err != nil {
+			return nil, err
+		}
+		restrictions = append(restrictions, fmt.Sprintf("%s.%s = %d AND %s.%s = %d AND %s.%s = 0 AND %s",
+			a, q(catalog.ColBranch), s.branch.ID, a, q(catalog.ColRevision), s.txTemp, a, q(catalog.ColDeleted), s.inList(tg.t, tg.alias, keys)))
+	}
+	return restrictions, nil
+}
+
+// runNativeMulti runs a generated multi-table UPDATE whose target table
+// sources stay physical while every other branched table reads through the
+// branch.
+func (s *Session) runNativeMulti(x *rewrite.Ctx, sql string, targets []*multiTarget) (*mysql.Result, error) {
+	st, err := x.ParseOne(sql)
+	if err != nil {
+		return nil, fmt.Errorf("internal: %w (%s)", err, sql)
+	}
+	up := st.(*ast.UpdateStmt)
+	var srcs []*source
+	collectSources(x, up.TableRefs.TableRefs, &srcs)
+	var skip []*ast.TableSource
+	for _, src := range srcs {
+		for _, tg := range targets {
+			if strings.EqualFold(src.alias, tg.alias) {
+				skip = append(skip, src.ts)
+			}
+		}
+	}
+	if _, err := x.Rewrite(st, skip...); err != nil {
+		return nil, err
+	}
+	// A source reading the same table as a target (a self-join) must be
+	// materialized, or MySQL refuses with 1093; a LIMIT keeps the derived
+	// table from being merged.
+	for _, src := range srcs {
+		sel, ok := src.ts.Source.(*ast.SelectStmt)
+		if !ok || src.t == nil {
+			continue
+		}
+		for _, tg := range targets {
+			if tg.t.Name == src.t.Name {
+				sel.Limit = &ast.Limit{Count: ast.NewValueExpr(uint64(math.MaxUint64), "", "")}
+			}
+		}
+	}
+	out, err := x.Restore(st)
+	if err != nil {
+		return nil, err
+	}
+	return s.execMain(out, false)
+}
+
+func (s *Session) finishTargets(x *rewrite.Ctx, targets []*multiTarget) error {
+	for _, tg := range targets {
+		if err := s.checkUniques(x, tg.t, tg.chk.uniques, false); err != nil {
+			return err
+		}
+		if err := s.checkChildFKs(x, tg.t, tg.chk.childFKs); err != nil {
+			return err
+		}
+		if tg.chk.parent {
+			if err := s.checkParentFKs(x, tg.t); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Session) doUpdateMulti(x *rewrite.Ctx, n *ast.UpdateStmt) (*mysql.Result, error) {
+	if n.With != nil {
+		return nil, rewrite.Unsupported("WITH ... UPDATE on branched tables")
+	}
+	var srcs []*source
+	collectSources(x, n.TableRefs.TableRefs, &srcs)
+	byAlias := map[string]*source{}
+	for _, src := range srcs {
+		byAlias[strings.ToLower(src.alias)] = src
+	}
+	assigned := map[*source]map[string]bool{}
+	var sets []string
+	for _, a := range n.List {
+		c := a.Column
+		var src *source
+		if c.Table.O != "" {
+			src = byAlias[c.Table.L]
+		} else {
+			for _, cand := range srcs {
+				if cand.t != nil && cand.t.HasColumn(c.Name.O) {
+					if src != nil {
+						return nil, rewrite.Unsupported("unqualified column '" + c.Name.O + "' in a multi-table UPDATE of branched tables")
+					}
+					src = cand
+				}
+			}
+		}
+		if src == nil {
+			return nil, rewrite.Unsupported("an UPDATE assignment whose table cannot be determined; qualify the column")
+		}
+		if src.t != nil {
+			if catalog.IsMetaColumn(c.Name.O) {
+				return nil, mysql.NewError(mysql.ER_BAD_FIELD_ERROR, fmt.Sprintf("Unknown column '%s' in 'field list'", c.Name.O))
+			}
+			if src.t.PKIndex(c.Name.O) >= 0 {
+				return nil, rewrite.Unsupported("updating primary key columns of branched tables")
+			}
+			for _, ref := range s.p.cat.Children(src.t.Name) {
+				for _, pc := range ref.FK.ParentCols {
+					if strings.EqualFold(pc, c.Name.O) && s.fkChecks {
+						return nil, rewrite.Unsupported("updating columns of a branched table that a foreign key references")
+					}
+				}
+			}
+		}
+		if assigned[src] == nil {
+			assigned[src] = map[string]bool{}
+		}
+		assigned[src][strings.ToLower(c.Name.O)] = true
+		if c.Table.O == "" {
+			c.Table = ast.NewCIStr(src.alias)
+		}
+		as, err := x.Restore(a)
+		if err != nil {
+			return nil, err
+		}
+		sets = append(sets, as)
+	}
+	var targets []*multiTarget
+	for _, src := range srcs {
+		cols := assigned[src]
+		if src.t == nil || cols == nil {
+			continue
+		}
+		tg := &multiTarget{source: src}
+		for _, u := range src.t.Uniques {
+			if u.TouchedBy(cols) {
+				tg.chk.uniques = append(tg.chk.uniques, u)
+			}
+		}
+		for _, f := range src.t.FKs {
+			for _, c := range f.Cols {
+				if cols[strings.ToLower(c)] {
+					tg.chk.childFKs = append(tg.chk.childFKs, f)
+					break
+				}
+			}
+		}
+		targets = append(targets, tg)
+	}
+	join, err := x.Restore(n.TableRefs.TableRefs)
+	if err != nil {
+		return nil, err
+	}
+	where, err := restoreOpt(x, " WHERE ", n.Where)
+	if err != nil {
+		return nil, err
+	}
+	ignore := ""
+	if n.IgnoreErr {
+		ignore = "IGNORE "
+	}
+	return s.writeTx(func() (*mysql.Result, error) {
+		restr, err := s.prepareTargets(x, targets, join, where)
+		if err != nil {
+			return nil, err
+		}
+		cond := strings.Join(restr, " AND ")
+		if where != "" {
+			cond = "(" + strings.TrimPrefix(where, " WHERE ") + ") AND " + cond
+		}
+		if cond == "" {
+			cond = "TRUE"
+		}
+		r, err := s.runNativeMulti(x, fmt.Sprintf("UPDATE %s%s SET %s WHERE %s", ignore, join, strings.Join(sets, ", "), cond), targets)
+		if err != nil {
+			return nil, err
+		}
+		return r, s.finishTargets(x, targets)
+	})
+}
+
+func (s *Session) doDeleteMulti(x *rewrite.Ctx, n *ast.DeleteStmt) (*mysql.Result, error) {
+	if n.With != nil {
+		return nil, rewrite.Unsupported("WITH ... DELETE on branched tables")
+	}
+	var srcs []*source
+	collectSources(x, n.TableRefs.TableRefs, &srcs)
+	var targets []*multiTarget
+	unmanagedTarget := false
+	for _, tn := range n.Tables.Tables {
+		var match *source
+		for _, src := range srcs {
+			if strings.EqualFold(src.alias, tn.Name.O) {
+				match = src
+			}
+		}
+		if match == nil {
+			return nil, mysql.NewError(1109, fmt.Sprintf("Unknown table '%s' in MULTI DELETE", tn.Name.O))
+		}
+		if match.t == nil {
+			unmanagedTarget = true
+			continue
+		}
+		targets = append(targets, &multiTarget{source: match, chk: writeChecks{parent: true}})
+	}
+	if unmanagedTarget && len(targets) > 0 {
+		return nil, rewrite.Unsupported("a multi-table DELETE from branched and unbranched tables together")
+	}
+	if len(targets) == 0 {
+		// Only unbranched tables are deleted from; branched ones are read.
+		return s.generic(x, n, "", nil, false)
+	}
+	join, err := x.Restore(n.TableRefs.TableRefs)
+	if err != nil {
+		return nil, err
+	}
+	where, err := restoreOpt(x, " WHERE ", n.Where)
+	if err != nil {
+		return nil, err
+	}
+	ignore := ""
+	if n.IgnoreErr {
+		ignore = "IGNORE "
+	}
+	var sets []string
+	for _, tg := range targets {
+		sets = append(sets, fmt.Sprintf("%s.%s = 1", q(tg.alias), q(catalog.ColDeleted)))
+	}
+	return s.writeTx(func() (*mysql.Result, error) {
+		restr, err := s.prepareTargets(x, targets, join, where)
+		if err != nil {
+			return nil, err
+		}
+		cond := strings.Join(restr, " AND ")
+		if where != "" {
+			cond = "(" + strings.TrimPrefix(where, " WHERE ") + ") AND " + cond
+		}
+		// A tombstone is an UPDATE of is_deleted: MySQL's multi-table UPDATE
+		// counts the rows changed, which equals the rows a DELETE removes.
+		r, err := s.runNativeMulti(x, fmt.Sprintf("UPDATE %s%s SET %s WHERE %s", ignore, join, strings.Join(sets, ", "), cond), targets)
+		if err != nil {
+			return nil, err
+		}
+		return r, s.finishTargets(x, targets)
+	})
 }
