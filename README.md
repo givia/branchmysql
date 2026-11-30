@@ -96,6 +96,6 @@ locks for every write path and `SELECT … FOR UPDATE/SHARE`; multi-statement
 queries; historical reads; prepared statements with binary-protocol results;
 TLS; introspection (`SHOW CREATE TABLE`, `information_schema`) that shows the
 application's schema; LAST_INSERT_ID, affected rows, warnings and MySQL error
-codes. Range/gap locks, SERIALIZABLE, primary-key updates and views over
-branched tables are **refused with error 1235**, never silently approximated.
+codes; views over branched tables (read through each branch). Range/gap
+locks, SERIALIZABLE and primary-key updates are **refused with error 1235**, never silently approximated.
 See [docs/ARCHITECTURE.md §7–8](docs/ARCHITECTURE.md#7-compatibility-status).

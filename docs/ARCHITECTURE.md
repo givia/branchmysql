@@ -163,8 +163,15 @@ data stays per branch. On branched tables:
 | primary key changes, adding foreign keys, FULLTEXT/SPATIAL, partitioning, other engines | refused (1235) |
 
 `ANALYZE TABLE` is passed through; `CREATE TABLE … AS SELECT` copies the
-branch's visible rows; `CREATE TABLE … LIKE` a branched table and views over
-branched tables are refused.
+branch's visible rows; `CREATE TABLE … LIKE` a branched table is refused.
+
+**Views** over branched tables are *logical*: `CREATE [OR REPLACE] VIEW`
+stores the original SELECT in the metadata (`_bm_views`) and every read of
+the view is expanded into it and then read through the session's branch, so
+each branch sees the view over its own data (views over views too). A
+physical placeholder view keeps `SHOW TABLES`, `SHOW COLUMNS` and tools
+working; `SHOW CREATE VIEW` shows the original definition. Such views are not
+updatable (MySQL's own error).
 
 ## 5. Transactions
 
@@ -252,8 +259,9 @@ not locked by anyone is safe but not implemented.
 | Connection pooling | none in the proxy (1:1). Client-side pools work normally. COM_RESET_CONNECTION rolls back. The proxy enforces the session's `wait_timeout` on idle clients and closes the client when its backend connection dies, so drivers discard dead connections as they would with MySQL. |
 | Schema introspection | `SHOW [FULL] COLUMNS`/`DESCRIBE`, `SHOW INDEX` and `SHOW CREATE TABLE` show the application's schema: no metadata columns or internal indexes, the logical primary key, the original index columns, `UNIQUE KEY`s and logical foreign keys (`SHOW CREATE TABLE` output recreates the original table; tested). `information_schema` `COLUMNS`, `STATISTICS`, `KEY_COLUMN_USAGE`, `TABLE_CONSTRAINTS` and `REFERENTIAL_CONSTRAINTS` are rewritten the same way. In `STATISTICS`, `SEQ_IN_INDEX` is shifted by one and `NON_UNIQUE` is 1 for logical UNIQUE keys. Use `-meta-db` to keep the `_bm_*` tables out of the application schema. |
 | `ONLY_FULL_GROUP_BY` | MySQL accepts `SELECT name … GROUP BY id` when `id` is the primary key. After rewriting, the physical key includes `branch_id` and `revision`, so MySQL rejects it (1055). The proxy then retries that rewritten query once without `ONLY_FULL_GROUP_BY`; a query that is genuinely invalid under the mode, on branched tables, is accepted too. |
-| Views, stored routines, triggers | **unsafe**: their bodies run inside MySQL and read physical rows. Creating views over branched tables is refused. Existing views and `CALL` are not analyzed. Branching a table with triggers is refused. |
-| Refused with 1235 | primary key updates, SERIALIZABLE, range/gap locking clauses (`NOWAIT`, `SKIP LOCKED`, FOR UPDATE over joins), `LOAD DATA` into branched tables, PARTITION selection, views over branched tables, the DDL listed in §4 |
+| Views | over branched tables: logical views (§4), read through the branch, not updatable. Views created *before* their tables were branched are physical views and read physical rows: recreate them through the proxy. |
+| Stored routines, triggers | **unsafe**: their bodies run inside MySQL and read physical rows. `CALL` is not analyzed. Branching a table with triggers is refused. |
+| Refused with 1235 | primary key updates, SERIALIZABLE, range/gap locking clauses (`NOWAIT`, `SKIP LOCKED`, FOR UPDATE over joins), `LOAD DATA` into branched tables, PARTITION selection, the DDL listed in §4 |
 | Statements the parser cannot parse | passed through if their text names no managed table, otherwise refused |
 
 ## 8. Open issues
@@ -274,8 +282,9 @@ not locked by anyone is safe but not implemented.
    use the value's bytes, so `'a'` and `'A'` take different locks while MySQL
    treats them as equal. Integer keys are exact; UNIQUE keys use collation
    weights and are exact.
-5. **Views, stored routines and existing triggers** bypass rewriting. The
-   TiDB parser can't parse `CREATE PROCEDURE … BEGIN … END`.
+5. **Stored routines, existing triggers and pre-existing physical views**
+   bypass rewriting. The TiDB parser can't parse `CREATE PROCEDURE … BEGIN …
+   END`. Logical views are expanded per read (no materialization).
 6. **Branching FK-linked tables is not atomic**: it is several DDL
    statements, and a failure part-way leaves some constraints converted.
 7. **The catalog is per proxy process.** DDL through one proxy is not seen by

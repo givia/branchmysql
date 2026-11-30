@@ -25,6 +25,7 @@ const (
 	ReservedPrefix = "_bm_"
 
 	BranchesTable = "_bm_branches"
+	ViewsTable    = "_bm_views"
 	TablesTable   = "_bm_tables"
 	LocksTable    = "_bm_locks"
 
@@ -181,6 +182,50 @@ func (c *Catalog) Children(name string) []ChildRef {
 	return out
 }
 
+// View is a logical view over branched tables: reads of it are expanded into
+// its SELECT, which is then read through the session's branch.
+type View struct {
+	Name string
+	Cols []string // optional column list
+	SQL  string   // the SELECT as the application wrote it (normalized)
+}
+
+// View returns the logical view with the given name, or nil.
+func (c *Catalog) View(name string) *View {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.views[name]
+}
+
+// ViewNames lists the logical views.
+func (c *Catalog) ViewNames() []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	var n []string
+	for k := range c.views {
+		n = append(n, k)
+	}
+	sort.Strings(n)
+	return n
+}
+
+// SaveView stores (or replaces) a logical view.
+func (c *Catalog) SaveView(conn *client.Conn, v *View) error {
+	if _, err := conn.Execute(fmt.Sprintf("REPLACE INTO %s (name, cols, definition) VALUES (?, ?, ?)", c.T(ViewsTable)),
+		v.Name, strings.Join(v.Cols, ","), v.SQL); err != nil {
+		return err
+	}
+	return c.Load(conn)
+}
+
+// DropView removes a logical view.
+func (c *Catalog) DropView(conn *client.Conn, name string) error {
+	if _, err := conn.Execute(fmt.Sprintf("DELETE FROM %s WHERE name = ?", c.T(ViewsTable)), name); err != nil {
+		return err
+	}
+	return c.Load(conn)
+}
+
 // UniqueKey is one logical UNIQUE constraint.
 type UniqueKey struct {
 	Name string
@@ -280,6 +325,7 @@ type Catalog struct {
 
 	mu       sync.RWMutex
 	tables   map[string]*Table
+	views    map[string]*View
 	branches map[int64]*Branch
 	byName   map[string]*Branch
 }
@@ -321,6 +367,11 @@ func (c *Catalog) Bootstrap(conn *client.Conn) error {
 			index_defs TEXT NULL,
 			managed_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
 			UNIQUE KEY name_uq (name)
+		) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS ` + c.T(ViewsTable) + ` (
+			name VARCHAR(64) NOT NULL PRIMARY KEY,
+			cols TEXT NULL,
+			definition MEDIUMTEXT NOT NULL
 		) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS ` + c.T(LocksTable) + ` (
 			table_id INT NOT NULL,
@@ -380,8 +431,24 @@ func (c *Catalog) Load(conn *client.Conn) error {
 		t.IndexDefs = decodeIndexDefs(defs)
 		tables[name] = t
 	}
+	views := map[string]*View{}
+	vr, err := conn.Execute(`SELECT name, IFNULL(cols, ''), definition FROM ` + c.T(ViewsTable))
+	if err != nil {
+		return err
+	}
+	for i := 0; i < vr.RowNumber(); i++ {
+		v := &View{}
+		v.Name, _ = vr.GetString(i, 0)
+		cols, _ := vr.GetString(i, 1)
+		if cols != "" {
+			v.Cols = strings.Split(cols, ",")
+		}
+		v.SQL, _ = vr.GetString(i, 2)
+		views[v.Name] = v
+	}
 	c.mu.Lock()
 	c.tables = tables
+	c.views = views
 	c.mu.Unlock()
 	return nil
 }
@@ -1053,7 +1120,7 @@ func (c *Catalog) RenameTable(conn *client.Conn, old, newName string) error {
 
 // NewStatic builds a catalog from in-memory definitions (tests, tools).
 func NewStatic(db string, tables ...*Table) *Catalog {
-	c := &Catalog{DB: db, tables: map[string]*Table{}, branches: map[int64]*Branch{}, byName: map[string]*Branch{}}
+	c := &Catalog{DB: db, tables: map[string]*Table{}, views: map[string]*View{}, branches: map[int64]*Branch{}, byName: map[string]*Branch{}}
 	for _, t := range tables {
 		c.tables[t.Name] = t
 	}

@@ -265,6 +265,10 @@ func (s *Session) introspect(x *rewrite.Ctx, n *ast.ShowStmt, sql string, binary
 	if n.DBName != "" && tn.Schema.O == "" {
 		tn = &ast.TableName{Schema: ast.NewCIStr(n.DBName), Name: tn.Name}
 	}
+	if v := x.LogicalView(tn); v != nil && (n.Tp == ast.ShowCreateView || n.Tp == ast.ShowCreateTable) {
+		r, err := s.showCreateView(sql, v)
+		return r, true, err
+	}
 	t := x.ManagedTable(tn)
 	if t == nil {
 		return nil, false, nil
@@ -375,4 +379,29 @@ func (s *Session) infoSchema(table string) string {
 		return "SELECT * FROM information_schema.REFERENTIAL_CONSTRAINTS UNION ALL " + strings.Join(extra, " UNION ALL ")
 	}
 	return ""
+}
+
+// showCreateView shows a logical view's original definition.
+func (s *Session) showCreateView(sql string, v *catalog.View) (*mysql.Result, error) {
+	r, err := s.be.Execute(sql)
+	if err != nil || r.Resultset == nil {
+		return r, err
+	}
+	rows := textRows(r)
+	c := col(r, "Create View")
+	if len(rows) != 1 || c < 0 || rows[0][c] == nil {
+		return r, nil
+	}
+	text := *rows[0][c]
+	at := strings.Index(text, "VIEW "+catalog.QuoteIdent(v.Name))
+	if at < 0 {
+		return r, nil
+	}
+	as := strings.Index(text[at:], " AS ")
+	if as < 0 {
+		return r, nil
+	}
+	def := text[:at+as+4] + v.SQL
+	rows[0][c] = &def
+	return withRows(r, rows), nil
 }

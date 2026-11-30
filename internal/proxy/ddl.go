@@ -444,3 +444,52 @@ func (s *Session) doRenameTables(x *rewrite.Ctx, n *ast.RenameTableStmt) (*mysql
 	}
 	return r, nil
 }
+
+// doCreateView creates a logical view over branched tables: the original
+// SELECT is stored and expanded on every read (so each branch sees its own
+// data); a physical placeholder view keeps SHOW TABLES, SHOW COLUMNS and tools
+// working. Such views are not updatable.
+func (s *Session) doCreateView(x *rewrite.Ctx, n *ast.CreateViewStmt) (*mysql.Result, error) {
+	if err := s.ddlPrologue(); err != nil {
+		return nil, err
+	}
+	// CHECK OPTION only governs writes through a view; these views are not
+	// updatable, so it has nothing to check.
+	if n.ViewName.Schema.O != "" && n.ViewName.Schema.O != s.p.cat.DB {
+		return nil, rewrite.Unsupported("views over branched tables in another database")
+	}
+	orig, err := x.Restore(n.Select)
+	if err != nil {
+		return nil, err
+	}
+	var cols []string
+	for _, c := range n.Cols {
+		cols = append(cols, c.O)
+	}
+	if _, err := x.Rewrite(n.Select); err != nil {
+		return nil, err
+	}
+	r, err := s.runDDL(x, n)
+	if err != nil {
+		return nil, err
+	}
+	return r, s.p.cat.SaveView(s.be, &catalog.View{Name: n.ViewName.Name.O, Cols: cols, SQL: orig})
+}
+
+func (s *Session) doDropViews(x *rewrite.Ctx, n *ast.DropTableStmt, sql string) (*mysql.Result, error) {
+	if err := s.ddlPrologue(); err != nil {
+		return nil, err
+	}
+	r, err := s.passthrough(sql, nil, false)
+	if err != nil {
+		return nil, err
+	}
+	for _, tn := range n.Tables {
+		if v := x.LogicalView(tn); v != nil {
+			if err := s.p.cat.DropView(s.be, v.Name); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return r, nil
+}

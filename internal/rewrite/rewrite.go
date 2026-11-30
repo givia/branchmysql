@@ -45,6 +45,41 @@ func Unsupported(what string) error {
 	return mysql.NewError(mysql.ER_NOT_SUPPORTED_YET, "BranchMySQL does not support "+what)
 }
 
+// LogicalView resolves a table name to a logical view, or nil.
+func (x *Ctx) LogicalView(tn *ast.TableName) *catalog.View {
+	schema := tn.Schema.O
+	if schema == "" {
+		schema = x.CurrentDB
+	}
+	if schema != x.Cat.DB {
+		return nil
+	}
+	return x.Cat.View(tn.Name.O)
+}
+
+// applyViewColumns names a view's columns from CREATE VIEW v (a, b, ...).
+func applyViewColumns(rs ast.ResultSetNode, cols []string) error {
+	var sel *ast.SelectStmt
+	switch s := rs.(type) {
+	case *ast.SelectStmt:
+		sel = s
+	case *ast.SetOprStmt:
+		if s.SelectList != nil && len(s.SelectList.Selects) > 0 {
+			sel, _ = s.SelectList.Selects[0].(*ast.SelectStmt)
+		}
+	}
+	if sel == nil || sel.Fields == nil || len(sel.Fields.Fields) != len(cols) {
+		return Unsupported("a view column list that doesn't match its SELECT list")
+	}
+	for i, f := range sel.Fields.Fields {
+		if f.WildCard != nil {
+			return Unsupported("a view column list with SELECT *")
+		}
+		f.AsName = ast.NewCIStr(cols[i])
+	}
+	return nil
+}
+
 // ManagedTable resolves a table name to a managed table, or nil.
 func (x *Ctx) ManagedTable(tn *ast.TableName) *catalog.Table {
 	schema := tn.Schema.O
@@ -105,6 +140,7 @@ func (x *Ctx) Rewrite(n ast.Node, skip ...*ast.TableSource) (*Result, error) {
 }
 
 type visitor struct {
+	depth  int
 	x      *Ctx
 	frames []ast.Node
 	ctes   map[string]bool
@@ -169,6 +205,36 @@ func (v *visitor) Enter(n ast.Node) (ast.Node, bool) {
 				v.res.Changed = true
 				return n, true
 			}
+		}
+		if lv := v.x.LogicalView(tn); lv != nil {
+			if v.depth > 32 {
+				v.err = fmt.Errorf("views nested too deeply")
+				return n, true
+			}
+			stmt, err := v.x.ParseOne(lv.SQL)
+			if err != nil {
+				v.err = fmt.Errorf("internal: parse view %s: %w", lv.Name, err)
+				return n, true
+			}
+			rs, ok := stmt.(ast.ResultSetNode)
+			if !ok {
+				v.err = fmt.Errorf("internal: view %s is not a SELECT", lv.Name)
+				return n, true
+			}
+			if len(lv.Cols) > 0 {
+				if err := applyViewColumns(rs, lv.Cols); err != nil {
+					v.err = err
+					return n, true
+				}
+			}
+			if n.AsName.L == "" {
+				n.AsName = tn.Name
+			}
+			n.Source = rs
+			v.res.Changed = true
+			v.depth++
+			// Visit the view's SELECT too: its own tables and views are rewritten.
+			return n, false
 		}
 		var t *catalog.Table
 		meta := false

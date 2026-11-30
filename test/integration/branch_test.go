@@ -480,7 +480,6 @@ func TestUnsupportedIsExplicit(t *testing.T) {
 		"ALTER TABLE orders ADD CONSTRAINT fk FOREIGN KEY (customer_id) REFERENCES customer (id)",
 		"ALTER TABLE customer ADD COLUMN branch_id INT",
 		"DROP TABLE orders",
-		"CREATE VIEW v_customer AS SELECT * FROM customer",
 		"LOCK TABLES customer WRITE",
 		"INSERT INTO customer VALUES (1, 'x', 'y') ON DUPLICATE KEY UPDATE id = 5",
 		"INSERT INTO customer (id, name, city) VALUES (CHAR_LENGTH(name), 'x', 'y')",
@@ -1228,4 +1227,44 @@ func TestCascadingForeignKeys(t *testing.T) {
 	mustExec(t, a, "DELETE FROM node WHERE id = 1")
 	expect(t, rows(t, a, "SELECT id FROM node"), "5")
 	expect(t, rows(t, integ, "SELECT COUNT(*) FROM node"), "5")
+}
+
+func TestLogicalViews(t *testing.T) {
+	e := newEnv(t, "bm_views", defaultOpts(), shopSchema, "customer", "orders")
+	ctx := context.Background()
+	integ := e.conn(t, "")
+	mustExec(t, integ, "CREATE VIEW big_spenders AS SELECT c.id, c.name, SUM(o.amount) AS total FROM customer c JOIN orders o ON o.customer_id = c.id GROUP BY c.id, c.name")
+	mustExec(t, integ, "CREATE VIEW top_name (who) AS SELECT name FROM big_spenders WHERE total >= 100") // a view over a view
+	mustExec(t, integ, "BRANCH CREATE A")
+	a := e.conn(t, "A")
+	mustExec(t, a, "UPDATE orders SET amount = 500 WHERE id = 12")
+
+	// Each branch sees the view over its own data.
+	expect(t, rows(t, a, "SELECT name, total FROM big_spenders ORDER BY id"), "Alice|150", "Carol|500", "Eve|20")
+	expect(t, rows(t, integ, "SELECT name, total FROM big_spenders ORDER BY id"), "Alice|150", "Carol|70", "Eve|20")
+	expect(t, rows(t, a, "SELECT who FROM top_name ORDER BY who"), "Alice", "Carol")
+	expect(t, rows(t, integ, "SELECT who FROM top_name ORDER BY who"), "Alice")
+	expect(t, rows(t, a, "SELECT b.name, c.city FROM big_spenders b JOIN customer c ON c.id = b.id WHERE b.total > 100 ORDER BY b.name"), "Alice|Amsterdam", "Carol|Utrecht")
+
+	// Tools still see the view, with its original definition.
+	expect(t, columns(t, a, "SELECT * FROM big_spenders"), "id", "name", "total")
+	if got := rows(t, a, "SHOW FULL TABLES WHERE Table_type = 'VIEW'"); len(got) != 2 {
+		t.Fatalf("SHOW FULL TABLES: %q", got)
+	}
+	def := rows(t, a, "SHOW CREATE VIEW big_spenders")[0]
+	if !strings.Contains(def, "VIEW `big_spenders` AS SELECT `c`.`id`") || strings.Contains(def, "branch_id") {
+		t.Fatalf("SHOW CREATE VIEW: %s", def)
+	}
+
+	// Not updatable.
+	_, err := a.ExecContext(ctx, "UPDATE big_spenders SET name = 'x'")
+	if err == nil {
+		t.Fatal("update through a view over branched tables must fail")
+	}
+
+	mustExec(t, integ, "CREATE OR REPLACE VIEW top_name (who) AS SELECT name FROM big_spenders WHERE total < 100")
+	expect(t, rows(t, a, "SELECT who FROM top_name"), "Eve")
+	mustExec(t, integ, "DROP VIEW top_name, big_spenders")
+	_, err = a.ExecContext(ctx, "SELECT * FROM big_spenders")
+	expectErr(t, err, 1146)
 }

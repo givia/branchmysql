@@ -588,6 +588,18 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 		return s.passthrough(sql, args, binary)
 	}
 	switch n := st.(type) {
+	case *ast.CreateViewStmt:
+		if s.touchesManaged(x, n.Select) {
+			return s.doCreateView(x, n)
+		}
+	case *ast.DropTableStmt:
+		if n.IsView {
+			for _, tn := range n.Tables {
+				if x.LogicalView(tn) != nil {
+					return s.doDropViews(x, n, sql)
+				}
+			}
+		}
 	case *ast.AlterTableStmt:
 		if t := x.ManagedTable(n.Table); t != nil {
 			return s.doAlter(x, n, t)
@@ -788,7 +800,7 @@ func causesImplicitCommit(st ast.StmtNode) bool {
 
 func (s *Session) touchesManaged(x *rewrite.Ctx, st ast.Node) bool {
 	for _, tn := range rewrite.TableNames(st) {
-		if x.ManagedTable(tn) != nil {
+		if x.ManagedTable(tn) != nil || x.LogicalView(tn) != nil {
 			return true
 		}
 	}
@@ -797,7 +809,7 @@ func (s *Session) touchesManaged(x *rewrite.Ctx, st ast.Node) bool {
 
 func (s *Session) mentionsManaged(sql string) bool {
 	l := strings.ToLower(sql)
-	for _, n := range s.p.cat.TableNames() {
+	for _, n := range append(s.p.cat.TableNames(), s.p.cat.ViewNames()...) {
 		if strings.Contains(l, strings.ToLower(n)) {
 			return true
 		}
