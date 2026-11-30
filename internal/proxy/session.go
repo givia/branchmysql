@@ -50,6 +50,7 @@ type Session struct {
 
 	multiStmts  bool         // client enabled multi-statement queries
 	sqlMode     string       // session sql_mode as text
+	fkChecks    bool         // @@foreign_key_checks
 
 	// Warnings of the user's statement when the proxy ran statements of its
 	// own after it (COMMIT, checks, ALTER for auto-manage): MySQL's
@@ -184,10 +185,12 @@ func (s *Session) setBranch(b *catalog.Branch, asOf int64) error {
 }
 
 func (s *Session) refreshSQLMode() error {
-	r, err := s.be.Execute("SELECT @@SESSION.sql_mode, @@SESSION.wait_timeout")
+	r, err := s.be.Execute("SELECT @@SESSION.sql_mode, @@SESSION.wait_timeout, @@SESSION.foreign_key_checks")
 	if err != nil {
 		return err
 	}
+	fkc, _ := r.GetInt(0, 2)
+	s.fkChecks = fkc != 0
 	modeStr, _ := r.GetString(0, 0)
 	s.sqlMode = modeStr
 	wt, _ := r.GetInt(0, 1)
@@ -565,7 +568,7 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 			r, err := s.generic(x, st, sql, args, false)
 			s.captureWarnings(r)
 			if err == nil && s.p.cfg.AutoManage && n.TemporaryKeyword == ast.TemporaryNone {
-				if merr := s.p.cat.ManageTable(s.be, n.Table.Name.O); merr != nil {
+				if merr := s.p.cat.ManageTables(s.be, []string{n.Table.Name.O}); merr != nil {
 					s.logf("auto-manage %s: not branched: %v", n.Table.Name.O, merr)
 				}
 			}
@@ -602,13 +605,17 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 // MySQL it cannot reset AUTO_INCREMENT (the counter is shared by all
 // branches) and it is not faster than DELETE.
 func (s *Session) doTruncate(x *rewrite.Ctx, t *catalog.Table) (*mysql.Result, error) {
+	if refs := s.p.cat.Children(t.Name); len(refs) > 0 && s.fkChecks {
+		return nil, &mysql.MyError{Code: 1701, State: "42000", Message: fmt.Sprintf(
+			"Cannot truncate a table referenced in a foreign key constraint (%s)", refs[0].FK.Describe(s.p.cat.DB, refs[0].Child.Name))}
+	}
 	if s.inTx {
 		if _, err := s.commitTx(); err != nil {
 			return nil, err
 		}
 	}
 	if _, err := s.updateLike(x, t, t.Name, nil, nil, nil, "", fmt.Sprintf("%s.%s = 1",
-		catalog.QuoteIdent(t.Name), catalog.QuoteIdent(catalog.ColDeleted)), nil); err != nil {
+		catalog.QuoteIdent(t.Name), catalog.QuoteIdent(catalog.ColDeleted)), writeChecks{}); err != nil {
 		return nil, err
 	}
 	return &mysql.Result{}, nil
@@ -640,7 +647,7 @@ func (s *Session) autoManage(x *rewrite.Ctx, st ast.StmtNode, sql string, args [
 			return nil, err, true
 		}
 		s.captureWarnings(r)
-		if err := s.p.cat.ManageTable(s.be, n.Table.Name.O); err != nil {
+		if err := s.p.cat.ManageTables(s.be, []string{n.Table.Name.O}); err != nil {
 			s.logf("auto-manage %s: not branched: %v", n.Table.Name.O, err)
 		}
 		return r, nil, true

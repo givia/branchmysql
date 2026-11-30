@@ -46,7 +46,7 @@ mysql -h127.0.0.1 -P3307 -u'app+feature' -papp app -e "UPDATE customer SET city 
 | `BRANCH CREATE <name> [FROM <parent>]` | fork at the parent's current committed revision (default parent: current branch) |
 | `BRANCH USE <name> [AT <revision>]` | switch the session's branch; `AT` gives a read-only historical view |
 | `BRANCH CURRENT` / `BRANCH LIST` | show the session's branch and chain / all branches |
-| `BRANCH MANAGE <table>` | turn a table into a branched table |
+| `BRANCH MANAGE <table> [<table> …]` | turn tables into branched tables (tables linked by foreign keys together) |
 | `BRANCH TABLES` | list managed tables |
 | `BRANCH STRATEGY <latest\|notexists\|window> [POINT ON\|OFF]` | per-session read plan (for benchmarking) |
 
@@ -92,9 +92,10 @@ subqueries); INSERT IGNORE; INSERT … SELECT with AUTO_INCREMENT keys;
 atomic revision publication; multi-statement queries; logical primary-key row
 locks for every write path and `SELECT … FOR UPDATE/SHARE`; historical reads;
 prepared statements with binary-protocol results; TLS; LAST_INSERT_ID,
-affected rows, warnings and MySQL error codes; logical UNIQUE keys, enforced on
-the rows each branch can see. Isolation is **READ COMMITTED**. Range/gap
-locking, foreign keys, REPLACE/ON DUPLICATE KEY UPDATE, multi-table DML and
+affected rows, warnings and MySQL error codes; logical UNIQUE keys and
+foreign keys (RESTRICT/NO ACTION), enforced on the rows each branch can see.
+Isolation is **READ COMMITTED**. Range/gap locking, cascading foreign keys,
+REPLACE/ON DUPLICATE KEY UPDATE, multi-table DML and
 other DDL on branched tables are **refused with error 1235**, never silently
 approximated. See
 [docs/ARCHITECTURE.md §7–8](docs/ARCHITECTURE.md#7-compatibility-status).

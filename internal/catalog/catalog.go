@@ -68,6 +68,73 @@ type Table struct {
 	// indexes (several versions of a row share the value); the proxy enforces
 	// uniqueness among the rows visible in each branch.
 	Uniques []*UniqueKey
+	// FKs are the table's logical foreign keys (this table is the child).
+	FKs []*ForeignKey
+}
+
+// ForeignKey is a logical foreign key of a child table (RESTRICT / NO ACTION).
+type ForeignKey struct {
+	Name       string
+	Cols       []string // child columns
+	Parent     string
+	ParentCols []string // referenced columns: the parent's PK or a UNIQUE key
+}
+
+// Describe renders the constraint as MySQL does in FK error messages.
+func (f *ForeignKey) Describe(db, child string) string {
+	var cc, pc []string
+	for _, c := range f.Cols {
+		cc = append(cc, QuoteIdent(c))
+	}
+	for _, c := range f.ParentCols {
+		pc = append(pc, QuoteIdent(c))
+	}
+	return fmt.Sprintf("%s.%s, CONSTRAINT %s FOREIGN KEY (%s) REFERENCES %s (%s)",
+		QuoteIdent(db), QuoteIdent(child), QuoteIdent(f.Name), strings.Join(cc, ", "), QuoteIdent(f.Parent), strings.Join(pc, ", "))
+}
+
+func encodeFKs(fks []*ForeignKey) string {
+	var parts []string
+	for _, f := range fks {
+		parts = append(parts, f.Name+":"+strings.Join(f.Cols, ",")+">"+f.Parent+":"+strings.Join(f.ParentCols, ","))
+	}
+	return strings.Join(parts, ";")
+}
+
+func decodeFKs(s string) []*ForeignKey {
+	var out []*ForeignKey
+	for _, part := range strings.Split(s, ";") {
+		child, parent, ok := strings.Cut(part, ">")
+		if !ok {
+			continue
+		}
+		name, cols, _ := strings.Cut(child, ":")
+		ptab, pcols, _ := strings.Cut(parent, ":")
+		out = append(out, &ForeignKey{Name: name, Cols: strings.Split(cols, ","), Parent: ptab, ParentCols: strings.Split(pcols, ",")})
+	}
+	return out
+}
+
+// ChildRef is a foreign key seen from its parent table.
+type ChildRef struct {
+	Child *Table
+	FK    *ForeignKey
+}
+
+// Children lists the logical foreign keys that reference table name.
+func (c *Catalog) Children(name string) []ChildRef {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	var out []ChildRef
+	for _, t := range c.tables {
+		for _, f := range t.FKs {
+			if f.Parent == name {
+				out = append(out, ChildRef{Child: t, FK: f})
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Child.Name+out[i].FK.Name < out[j].Child.Name+out[j].FK.Name })
+	return out
 }
 
 // UniqueKey is one logical UNIQUE constraint.
@@ -203,6 +270,7 @@ func (c *Catalog) Bootstrap(conn *client.Conn) error {
 			name VARCHAR(64) NOT NULL,
 			pk_columns VARCHAR(1024) NOT NULL,
 			unique_keys VARCHAR(4096) NOT NULL DEFAULT '',
+			foreign_keys VARCHAR(4096) NOT NULL DEFAULT '',
 			managed_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
 			UNIQUE KEY name_uq (name)
 		) ENGINE=InnoDB`,
@@ -219,18 +287,20 @@ func (c *Catalog) Bootstrap(conn *client.Conn) error {
 			return fmt.Errorf("bootstrap: %w", err)
 		}
 	}
-	// Metadata created by an older version lacks unique_keys.
+	// Metadata created by an older version lacks newer columns.
 	meta := c.MetaDB
 	if meta == "" {
 		meta = c.DB
 	}
-	r, err := conn.Execute(`SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = 'unique_keys'`, meta, TablesTable)
-	if err != nil {
-		return err
-	}
-	if n, _ := r.GetInt(0, 0); n == 0 {
-		if _, err := conn.Execute(`ALTER TABLE ` + c.T(TablesTable) + ` ADD COLUMN unique_keys VARCHAR(4096) NOT NULL DEFAULT ''`); err != nil {
+	for _, col := range []string{"unique_keys", "foreign_keys"} {
+		r, err := conn.Execute(`SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?`, meta, TablesTable, col)
+		if err != nil {
 			return err
+		}
+		if n, _ := r.GetInt(0, 0); n == 0 {
+			if _, err := conn.Execute(`ALTER TABLE ` + c.T(TablesTable) + ` ADD COLUMN ` + col + ` VARCHAR(4096) NOT NULL DEFAULT ''`); err != nil {
+				return err
+			}
 		}
 	}
 	return c.Load(conn)
@@ -241,7 +311,7 @@ func (c *Catalog) Load(conn *client.Conn) error {
 	if err := c.loadBranches(conn); err != nil {
 		return err
 	}
-	r, err := conn.Execute(`SELECT id, name, pk_columns, unique_keys FROM ` + c.T(TablesTable))
+	r, err := conn.Execute(`SELECT id, name, pk_columns, unique_keys, foreign_keys FROM ` + c.T(TablesTable))
 	if err != nil {
 		return err
 	}
@@ -256,6 +326,8 @@ func (c *Catalog) Load(conn *client.Conn) error {
 			return err
 		}
 		t.ID = id
+		fks, _ := r.GetString(i, 4)
+		t.FKs = decodeFKs(fks)
 		tables[name] = t
 	}
 	c.mu.Lock()
@@ -493,6 +565,170 @@ func describeManaged(conn *client.Conn, db, name string, pk []string, uniques []
 		t.Uniques = append(t.Uniques, u)
 	}
 	return t, nil
+}
+
+type fkRow struct {
+	name, child, col, parent, pcol, updRule, delRule, parentSchema string
+}
+
+// fkRows lists foreign-key columns where table is the child (asChild) or the parent.
+func (c *Catalog) fkRows(conn *client.Conn, table string, asChild bool) ([]fkRow, error) {
+	cond := "kcu.TABLE_SCHEMA = ? AND kcu.TABLE_NAME = ?"
+	if !asChild {
+		cond = "kcu.REFERENCED_TABLE_SCHEMA = ? AND kcu.REFERENCED_TABLE_NAME = ?"
+	}
+	r, err := conn.Execute(`SELECT kcu.CONSTRAINT_NAME, kcu.TABLE_NAME, kcu.COLUMN_NAME, kcu.REFERENCED_TABLE_NAME,
+		kcu.REFERENCED_COLUMN_NAME, rc.UPDATE_RULE, rc.DELETE_RULE, kcu.REFERENCED_TABLE_SCHEMA
+		FROM information_schema.KEY_COLUMN_USAGE kcu
+		JOIN information_schema.REFERENTIAL_CONSTRAINTS rc
+		  ON rc.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME AND rc.TABLE_NAME = kcu.TABLE_NAME
+		WHERE kcu.REFERENCED_TABLE_NAME IS NOT NULL AND `+cond+`
+		ORDER BY kcu.TABLE_NAME, kcu.CONSTRAINT_NAME, kcu.ORDINAL_POSITION`, c.DB, table)
+	if err != nil {
+		return nil, err
+	}
+	var out []fkRow
+	for i := 0; i < r.RowNumber(); i++ {
+		var f fkRow
+		f.name, _ = r.GetString(i, 0)
+		f.child, _ = r.GetString(i, 1)
+		f.col, _ = r.GetString(i, 2)
+		f.parent, _ = r.GetString(i, 3)
+		f.pcol, _ = r.GetString(i, 4)
+		f.updRule, _ = r.GetString(i, 5)
+		f.delRule, _ = r.GetString(i, 6)
+		f.parentSchema, _ = r.GetString(i, 7)
+		out = append(out, f)
+	}
+	return out, nil
+}
+
+// keyColumnSets lists the PRIMARY and UNIQUE column lists of a table.
+func keyColumnSets(conn *client.Conn, db, table string) ([][]string, error) {
+	ixs, err := describeIndexes(conn, db, table)
+	if err != nil {
+		return nil, err
+	}
+	var out [][]string
+	for _, ix := range ixs {
+		if ix.name == "PRIMARY" || ix.unique {
+			var cols []string
+			for _, c := range ix.columns {
+				cols = append(cols, unquoteIdent(c))
+			}
+			out = append(out, cols)
+		}
+	}
+	return out, nil
+}
+
+// ManageTables converts several tables at once. Tables linked by foreign keys
+// must be branched together (or already be branched): their physical FK
+// constraints are dropped and kept as logical ones, which the proxy enforces
+// on the rows visible in each branch. Only RESTRICT / NO ACTION rules and
+// references to a primary key or UNIQUE key are supported.
+func (c *Catalog) ManageTables(conn *client.Conn, names []string) error {
+	group := map[string]bool{}
+	for _, n := range names {
+		if c.Table(n) != nil {
+			return mysql.NewError(mysql.ER_UNKNOWN_ERROR, fmt.Sprintf("BranchMySQL: table '%s' is already managed", n))
+		}
+		group[n] = true
+	}
+	inScope := func(t string) bool { return group[t] || c.Table(t) != nil }
+	childFKs := map[string][]*ForeignKey{}
+	var drops []string
+	var missing []string
+	seenDrop := map[string]bool{}
+	for _, n := range names {
+		for _, asChild := range []bool{true, false} {
+			rows, err := c.fkRows(conn, n, asChild)
+			if err != nil {
+				return err
+			}
+			byName := map[string]*ForeignKey{}
+			var order []string
+			for _, f := range rows {
+				if f.parentSchema != c.DB {
+					return unsupported(fmt.Sprintf("foreign key '%s' across databases", f.name))
+				}
+				if !(f.updRule == "RESTRICT" || f.updRule == "NO ACTION") || !(f.delRule == "RESTRICT" || f.delRule == "NO ACTION") {
+					return unsupported(fmt.Sprintf("foreign key '%s' with ON DELETE %s / ON UPDATE %s (only RESTRICT and NO ACTION are implemented)", f.name, f.delRule, f.updRule))
+				}
+				for _, t := range []string{f.child, f.parent} {
+					if !inScope(t) && !contains(missing, t) {
+						missing = append(missing, t)
+					}
+				}
+				k := f.child + "." + f.name
+				fk := byName[k]
+				if fk == nil {
+					fk = &ForeignKey{Name: f.name, Parent: f.parent}
+					byName[k] = fk
+					order = append(order, k)
+				}
+				fk.Cols = append(fk.Cols, f.col)
+				fk.ParentCols = append(fk.ParentCols, f.pcol)
+				if !seenDrop[k] {
+					seenDrop[k] = true
+					drops = append(drops, fmt.Sprintf("ALTER TABLE %s.%s DROP FOREIGN KEY %s", QuoteIdent(c.DB), QuoteIdent(f.child), QuoteIdent(f.name)))
+				}
+			}
+			if asChild {
+				for _, k := range order {
+					childFKs[n] = append(childFKs[n], byName[k])
+				}
+			}
+		}
+	}
+	if len(missing) > 0 {
+		return unsupported(fmt.Sprintf("branching these tables alone: foreign keys link them to %s; branch them together (BRANCH MANAGE %s %s)",
+			strings.Join(missing, ", "), strings.Join(names, " "), strings.Join(missing, " ")))
+	}
+	// References must target a primary or UNIQUE key of the parent.
+	for _, n := range names {
+		for _, fk := range childFKs[n] {
+			sets, err := keyColumnSets(conn, c.DB, fk.Parent)
+			if err != nil {
+				return err
+			}
+			ok := false
+			for _, set := range sets {
+				if strings.EqualFold(strings.Join(set, ","), strings.Join(fk.ParentCols, ",")) {
+					ok = true
+				}
+			}
+			if pt := c.Table(fk.Parent); pt != nil {
+				if strings.EqualFold(strings.Join(pt.PK, ","), strings.Join(fk.ParentCols, ",")) {
+					ok = true
+				}
+				for _, u := range pt.Uniques {
+					if strings.EqualFold(strings.Join(u.Cols, ","), strings.Join(fk.ParentCols, ",")) {
+						ok = true
+					}
+				}
+			}
+			if !ok {
+				return unsupported(fmt.Sprintf("foreign key '%s' that does not reference a primary or UNIQUE key", fk.Name))
+			}
+		}
+	}
+	for _, d := range drops {
+		if _, err := conn.Execute(d); err != nil {
+			return err
+		}
+	}
+	for _, n := range names {
+		if err := c.ManageTable(conn, n); err != nil {
+			return err
+		}
+		if fks := childFKs[n]; len(fks) > 0 {
+			if _, err := conn.Execute(fmt.Sprintf("UPDATE %s SET foreign_keys = ? WHERE name = ?", c.T(TablesTable)), encodeFKs(fks), n); err != nil {
+				return err
+			}
+		}
+	}
+	return c.Load(conn)
 }
 
 // ManageTable converts an ordinary InnoDB table into a branch-aware table.

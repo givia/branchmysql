@@ -19,7 +19,7 @@ import (
 //	BRANCH USE <name> [AT <revision>]      switch branch; AT gives a read-only historical view
 //	BRANCH CURRENT                         current branch, revision bound and chain
 //	BRANCH LIST                            all branches
-//	BRANCH MANAGE <table>                  convert a table into a branched table
+//	BRANCH MANAGE <table> [<table> ...]    convert tables (FK-linked ones together) into branched tables
 //	BRANCH TABLES                          managed tables
 //	BRANCH STRATEGY <latest|notexists|window> [POINT ON|OFF]   session read strategy (benchmarks)
 
@@ -110,11 +110,20 @@ func (s *Session) admin(sql string) (*mysql.Result, error) {
 		return s.be.Execute(`SELECT b.id, b.name, p.name AS parent, b.fork_revision, b.head_revision, b.created_at
 			FROM ` + s.p.cat.T(catalog.BranchesTable) + ` b LEFT JOIN ` + s.p.cat.T(catalog.BranchesTable) + ` p ON p.id = b.parent_id ORDER BY b.id`)
 	case "MANAGE":
-		name := unident(f[len(f)-1])
+		names := f[2:]
+		if len(names) > 0 && strings.EqualFold(names[0], "TABLE") {
+			names = names[1:]
+		}
+		if len(names) == 0 {
+			return nil, adminErr("usage: BRANCH MANAGE <table> [<table> ...]")
+		}
+		for i := range names {
+			names[i] = unident(strings.TrimSuffix(names[i], ","))
+		}
 		if s.db != s.p.cat.DB {
 			return nil, adminErr("connect to database %q to manage its tables", s.p.cat.DB)
 		}
-		if err := s.p.cat.ManageTable(s.be, name); err != nil {
+		if err := s.p.cat.ManageTables(s.be, names); err != nil {
 			return nil, err
 		}
 		return nil, nil

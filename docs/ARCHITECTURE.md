@@ -139,6 +139,7 @@ updated or deleted (one exception: our own *uncommitted* rows, see §5).
 | `DELETE` (single table) | Same as UPDATE, with `SET is_deleted = 1` as the native step: the tombstone. |
 | `SELECT … FOR UPDATE / FOR SHARE` | Lock the keys of matching visible rows, plus the key from a full-PK equality even if no row exists yet. Then run a plain read. |
 | Logical UNIQUE | After INSERT, or an UPDATE that assigns a unique column, has written its rows: lock each value the transaction now holds (lock key = the value's collation weight, `WEIGHT_STRING`, so `Ann`/`ann` collide under a `_ci` collation), then look for another **visible** row with the same value and a different primary key. A conflict returns MySQL's message (`Duplicate entry 'x' for key 't.idx'`) and the savepoint rolls the statement back. `NULL`s never conflict. Unlike InnoDB, which checks row by row, the check runs once per statement, so swapping two values in one UPDATE succeeds. `INSERT IGNORE`/`UPDATE IGNORE` hitting a conflict is refused (1235). |
+| Logical foreign keys | `BRANCH MANAGE a b …` branches FK-linked tables together (refusing, with the list of missing tables, if a partner would stay unbranched), drops the physical constraints and keeps them as logical ones. **Child side** (INSERT, UPDATE of FK columns): lock the referenced parent key in the branch, with the same lock a parent DELETE takes, then require a visible parent, else MySQL's 1452 message. **Parent side** (DELETE): after tombstoning, a visible child still referencing the row gives 1451; `TRUNCATE` of a referenced table gives 1701. `SET foreign_key_checks = 0` disables both, as in MySQL. Only `RESTRICT`/`NO ACTION` rules and references to a primary or UNIQUE key are supported; `CASCADE`/`SET NULL`/`SET DEFAULT` tables are refused, as is updating a referenced UNIQUE column. |
 
 A no-op UPDATE still copies the row up, so it creates a version identical to
 its parent. This is harmless: the version is already snapshot-isolated.
@@ -230,7 +231,7 @@ not locked by anyone is safe but not implemented.
 | Schema introspection | `SHOW CREATE TABLE`, `SHOW COLUMNS` and `information_schema` **expose the metadata columns** (COM_FIELD_LIST filters them). ORMs that introspect will see them. The `_bm_*` metadata tables can be moved out of the application schema with `-meta-db`. |
 | Views, stored routines, triggers | **unsafe**: their bodies run inside MySQL and read physical rows. Creating views over managed tables is refused. Existing views and `CALL` are not analyzed. Managing a table with triggers is refused. |
 | Logical UNIQUE | implemented (see §4). UNIQUE indexes on a column prefix are refused. |
-| Foreign keys | not implemented: managing a table with an FK (either side) is **refused**, not silently weakened. |
+| Foreign keys | implemented for `RESTRICT`/`NO ACTION` (see §4). `CASCADE`, `SET NULL` and `SET DEFAULT` rules are refused when branching the table. |
 | `ONLY_FULL_GROUP_BY` | MySQL accepts `SELECT name … GROUP BY id` when `id` is the primary key. After rewriting, the physical key includes `branch_id` and `revision`, so MySQL rejects it (1055). The proxy then retries that rewritten query once without `ONLY_FULL_GROUP_BY`, so such queries work; a query that is genuinely invalid under the mode, on branched tables, is accepted too. |
 | REPLACE, ON DUPLICATE KEY UPDATE, PK updates, multi-table UPDATE/DELETE, INSERT … SELECT with explicit PKs, non-literal PK values, LOAD DATA, PARTITION selection | refused with 1235 |
 | Statements the parser cannot parse | passed through if their text names no managed table, otherwise refused |
@@ -243,11 +244,12 @@ not locked by anyone is safe but not implemented.
    computed before its locks are granted. Rows that start matching because
    another transaction commits while we wait are missed, like InnoDB's RC
    semi-consistent read. Rows that stop matching are filtered by the re-check.
-3. **Referential integrity** across branches is not enforced (tables with
-   foreign keys can't be managed yet). Design: like logical UNIQUE, a child
-   write needs a visible parent and a parent delete/key change is refused
-   while visible children exist, both under lock records. Logical UNIQUE is
-   implemented (§4).
+3. **Cascading foreign keys** (`ON DELETE CASCADE`, `SET NULL`, `SET DEFAULT`
+   and `ON UPDATE` actions) are not implemented: tables using them can't be
+   branched yet. They would be proxy-driven writes on the child tables.
+   `RESTRICT`/`NO ACTION` foreign keys and logical UNIQUE keys are enforced
+   (§4). Both are checked once per statement, not row by row. Branching
+   FK-linked tables is several DDL statements and is not atomic.
 4. **String primary keys under case-insensitive collations.** PK lock keys use the
    value's bytes, so `'a'` and `'A'` take different locks while MySQL treats
    them as equal. Concurrent inserts differing only in case can both pass the

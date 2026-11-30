@@ -764,3 +764,133 @@ func TestLogicalUnique(t *testing.T) {
 		t.Fatalf("expected several physical rows for ann@x.com")
 	}
 }
+
+func TestForeignKeys(t *testing.T) {
+	e := newEnv(t, "bm_fk", defaultOpts(), []string{
+		`CREATE TABLE customer (id INT PRIMARY KEY, name VARCHAR(50) NOT NULL, email VARCHAR(50) NOT NULL, UNIQUE KEY email_uq (email))`,
+		`CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT NULL, amount INT NOT NULL,
+			CONSTRAINT fk_cust FOREIGN KEY (customer_id) REFERENCES customer (id))`,
+		`CREATE TABLE note (id INT PRIMARY KEY, author_email VARCHAR(50) NOT NULL,
+			CONSTRAINT fk_author FOREIGN KEY (author_email) REFERENCES customer (email))`,
+		`CREATE TABLE employee (id INT PRIMARY KEY, manager_id INT NULL,
+			CONSTRAINT fk_mgr FOREIGN KEY (manager_id) REFERENCES employee (id))`,
+		`CREATE TABLE cascading (id INT PRIMARY KEY, customer_id INT,
+			CONSTRAINT fk_casc FOREIGN KEY (customer_id) REFERENCES customer (id) ON DELETE CASCADE)`,
+		`INSERT INTO customer VALUES (1, 'Ann', 'ann@x.com'), (2, 'Bob', 'bob@x.com'), (3, 'Cy', 'cy@x.com'), (5, 'Eve', 'eve@x.com')`,
+		`INSERT INTO orders VALUES (10, 1, 100), (11, 2, 50)`,
+		`INSERT INTO note VALUES (1, 'ann@x.com')`,
+		`INSERT INTO employee VALUES (1, NULL), (2, 1)`,
+	})
+	ctx := context.Background()
+	integ := e.conn(t, "")
+
+	// FK-linked tables are branched together; CASCADE is refused explicitly.
+	_, err := integ.ExecContext(ctx, "BRANCH MANAGE orders")
+	expectErr(t, err, 1235)
+	if !strings.Contains(err.Error(), "customer") {
+		t.Fatalf("error should name the missing table: %v", err)
+	}
+	mustExec(t, e.backend, "DROP TABLE cascading")
+	mustExec(t, integ, "BRANCH MANAGE customer orders note employee")
+	// The physical constraints are gone (versions of one parent share its key).
+	expect(t, rows(t, e.backend, "SELECT COUNT(*) FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = 'bm_fk'"), "0")
+
+	mustExec(t, integ, "BRANCH CREATE A")
+	mustExec(t, integ, "BRANCH CREATE B")
+	a, b := e.conn(t, "A"), e.conn(t, "B")
+	fkErr := func(c execer, q string, code uint16, constraint string) {
+		t.Helper()
+		_, err := c.ExecContext(ctx, q)
+		expectErr(t, err, code)
+		if !strings.Contains(err.Error(), "CONSTRAINT `"+constraint+"`") {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+
+	// Child writes need a visible parent; NULL references nothing.
+	fkErr(a, "INSERT INTO orders VALUES (20, 99, 1)", 1452, "fk_cust")
+	mustExec(t, a, "INSERT INTO orders VALUES (20, 3, 1), (21, NULL, 2)")
+	fkErr(a, "UPDATE orders SET customer_id = 98 WHERE id = 20", 1452, "fk_cust")
+	expect(t, rows(t, a, "SELECT customer_id FROM orders WHERE id = 20"), "3")
+
+	// Parents with visible children can't be deleted; the failed statement left nothing.
+	// (customer 1 is referenced by an order and by a note: either may be named)
+	_, err = a.ExecContext(ctx, "DELETE FROM customer WHERE id = 1")
+	expectErr(t, err, 1451)
+	_, err = a.ExecContext(ctx, "DELETE FROM customer WHERE id IN (1, 5)")
+	expectErr(t, err, 1451)
+	expect(t, rows(t, a, "SELECT COUNT(*) FROM customer"), "4")
+	// Delete the children first, then the parent (also in one multi-step transaction).
+	mustExec(t, a, "BEGIN")
+	mustExec(t, a, "DELETE FROM orders WHERE customer_id = 2")
+	mustExec(t, a, "DELETE FROM customer WHERE id = 2")
+	mustExec(t, a, "COMMIT")
+	// ...in A only: the root and B still have Bob and his order.
+	expect(t, rows(t, integ, "SELECT COUNT(*) FROM orders WHERE customer_id = 2"), "1")
+	fkErr(b, "DELETE FROM customer WHERE id = 2", 1451, "fk_cust")
+
+	// Branch-local parents: deleted in B, still present in A.
+	mustExec(t, b, "DELETE FROM customer WHERE id = 3")
+	fkErr(b, "INSERT INTO orders VALUES (30, 3, 1)", 1452, "fk_cust")
+	mustExec(t, a, "INSERT INTO orders VALUES (31, 3, 1)")
+	// A parent created in the branch can be referenced in the same transaction.
+	mustExec(t, b, "BEGIN")
+	mustExec(t, b, "INSERT INTO customer VALUES (7, 'New', 'new@x.com')")
+	mustExec(t, b, "INSERT INTO orders VALUES (32, 7, 1)")
+	mustExec(t, b, "COMMIT")
+
+	// References to a UNIQUE key work the same way, under the column's collation.
+	fkErr(a, "INSERT INTO note VALUES (2, 'bob@x.com')", 1452, "fk_author") // Bob was deleted in A
+	mustExec(t, a, "INSERT INTO note VALUES (3, 'ANN@x.com')")
+	_, err = a.ExecContext(ctx, "UPDATE customer SET email = 'ann2@x.com' WHERE id = 1")
+	expectErr(t, err, 1235) // referenced columns can't be updated yet
+
+	// Self-reference: a manager with reports can't go, both together can.
+	fkErr(a, "DELETE FROM employee WHERE id = 1", 1451, "fk_mgr")
+	mustExec(t, a, "DELETE FROM employee")
+	expect(t, rows(t, integ, "SELECT COUNT(*) FROM employee"), "2")
+
+	// TRUNCATE of a referenced table is MySQL's 1701; of a child it works.
+	_, err = b.ExecContext(ctx, "TRUNCATE TABLE customer")
+	expectErr(t, err, 1701)
+	mustExec(t, b, "TRUNCATE TABLE note")
+
+	// foreign_key_checks = 0 turns the checks off, as in MySQL.
+	mustExec(t, b, "SET foreign_key_checks = 0")
+	mustExec(t, b, "INSERT INTO orders VALUES (40, 999, 1)")
+	mustExec(t, b, "SET foreign_key_checks = 1")
+	fkErr(b, "INSERT INTO orders VALUES (41, 999, 1)", 1452, "fk_cust")
+
+	// Concurrency, child first: the parent delete waits for the child's commit, then fails.
+	t1, t2 := e.conn(t, "A"), e.conn(t, "A")
+	mustExec(t, t1, "BEGIN")
+	mustExec(t, t1, "INSERT INTO orders VALUES (50, 5, 1)")
+	done := make(chan error, 1)
+	go func() {
+		_, err := t2.ExecContext(ctx, "DELETE FROM customer WHERE id = 5")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("parent delete did not wait for the child insert: %v", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	mustExec(t, t1, "COMMIT")
+	expectErr(t, <-done, 1451)
+
+	// Concurrency, parent first: the child insert waits for the delete's commit, then fails.
+	mustExec(t, a, "INSERT INTO customer VALUES (8, 'Tmp', 'tmp@x.com')")
+	mustExec(t, t2, "BEGIN")
+	mustExec(t, t2, "DELETE FROM customer WHERE id = 8")
+	go func() {
+		_, err := t1.ExecContext(ctx, "INSERT INTO orders VALUES (51, 8, 1)")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("child insert did not wait for the parent delete: %v", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	mustExec(t, t2, "COMMIT")
+	expectErr(t, <-done, 1452)
+}

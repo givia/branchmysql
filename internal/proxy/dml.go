@@ -373,13 +373,28 @@ func (s *Session) doUpdate(x *rewrite.Ctx, n *ast.UpdateStmt, sql string, args [
 	for _, a := range n.List {
 		assigned[strings.ToLower(a.Column.Name.O)] = true
 	}
-	var touched []*catalog.UniqueKey
+	var chk writeChecks
 	for _, u := range t.Uniques {
 		if u.TouchedBy(assigned) {
-			touched = append(touched, u)
+			chk.uniques = append(chk.uniques, u)
 		}
 	}
-	return s.updateLike(x, t, alias, n.Where, n.Order, n.Limit, ignore, strings.Join(sets, ", "), touched)
+	for _, f := range t.FKs {
+		for _, c := range f.Cols {
+			if assigned[strings.ToLower(c)] {
+				chk.childFKs = append(chk.childFKs, f)
+				break
+			}
+		}
+	}
+	for _, ref := range s.p.cat.Children(t.Name) {
+		for _, c := range ref.FK.ParentCols {
+			if assigned[strings.ToLower(c)] && s.fkChecks {
+				return nil, rewrite.Unsupported("updating columns of a branched table that a foreign key references")
+			}
+		}
+	}
+	return s.updateLike(x, t, alias, n.Where, n.Order, n.Limit, ignore, strings.Join(sets, ", "), chk)
 }
 
 func (s *Session) doDelete(x *rewrite.Ctx, n *ast.DeleteStmt, sql string, args []any) (*mysql.Result, error) {
@@ -403,10 +418,10 @@ func (s *Session) doDelete(x *rewrite.Ctx, n *ast.DeleteStmt, sql string, args [
 		ignore = "IGNORE "
 	}
 	// A delete is an update that writes a tombstone.
-	return s.updateLike(x, t, alias, n.Where, n.Order, n.Limit, ignore, fmt.Sprintf("%s.%s = 1", q(alias), q(catalog.ColDeleted)), nil)
+	return s.updateLike(x, t, alias, n.Where, n.Order, n.Limit, ignore, fmt.Sprintf("%s.%s = 1", q(alias), q(catalog.ColDeleted)), writeChecks{parent: true})
 }
 
-func (s *Session) updateLike(x *rewrite.Ctx, t *catalog.Table, alias string, whereN ast.ExprNode, orderN *ast.OrderByClause, limitN *ast.Limit, ignore, set string, uniques []*catalog.UniqueKey) (*mysql.Result, error) {
+func (s *Session) updateLike(x *rewrite.Ctx, t *catalog.Table, alias string, whereN ast.ExprNode, orderN *ast.OrderByClause, limitN *ast.Limit, ignore, set string, chk writeChecks) (*mysql.Result, error) {
 	where, err := restoreOpt(x, " WHERE ", whereN)
 	if err != nil {
 		return nil, err
@@ -450,8 +465,19 @@ func (s *Session) updateLike(x *rewrite.Ctx, t *catalog.Table, alias string, whe
 		if err != nil {
 			return nil, err
 		}
-		// 5. logical UNIQUE keys the statement may have changed.
-		return r, s.checkUniques(x, t, uniques, ignore != "")
+		// 5. logical constraints the statement may have violated.
+		if err := s.checkUniques(x, t, chk.uniques, ignore != ""); err != nil {
+			return nil, err
+		}
+		if err := s.checkChildFKs(x, t, chk.childFKs); err != nil {
+			return nil, err
+		}
+		if chk.parent {
+			if err := s.checkParentFKs(x, t); err != nil {
+				return nil, err
+			}
+		}
+		return r, nil
 	})
 }
 
@@ -624,7 +650,10 @@ func (s *Session) doInsert(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table) 
 			if err != nil {
 				return nil, err
 			}
-			return r, s.checkUniques(x, t, t.Uniques, n.IgnoreErr)
+			if err := s.checkUniques(x, t, t.Uniques, n.IgnoreErr); err != nil {
+				return nil, err
+			}
+			return r, s.checkChildFKs(x, t, t.FKs)
 		})
 	}
 
@@ -748,7 +777,10 @@ func (s *Session) doInsert(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table) 
 		if err != nil {
 			return nil, err
 		}
-		return r, s.checkUniques(x, t, t.Uniques, n.IgnoreErr)
+		if err := s.checkUniques(x, t, t.Uniques, n.IgnoreErr); err != nil {
+			return nil, err
+		}
+		return r, s.checkChildFKs(x, t, t.FKs)
 	})
 }
 
@@ -827,6 +859,182 @@ func (s *Session) checkUniques(x *rewrite.Ctx, t *catalog.Table, uniques []*cata
 			v, _ := r.GetString(0, 0)
 			return &mysql.MyError{Code: mysql.ER_DUP_ENTRY, State: "23000",
 				Message: fmt.Sprintf("Duplicate entry '%s' for key '%s.%s'", v, t.Name, u.Name)}
+		}
+	}
+	return nil
+}
+
+// writeChecks lists the logical constraints a write must verify.
+type writeChecks struct {
+	uniques  []*catalog.UniqueKey
+	childFKs []*catalog.ForeignKey // FKs of the written table whose columns may have changed
+	parent   bool                  // rows were deleted: check FKs that reference this table
+}
+
+// ownRows is the WHERE clause selecting this transaction's uncommitted rows.
+func (s *Session) ownRows(alias string, deleted int) string {
+	return fmt.Sprintf("%s.%s = %d AND %s.%s = %d AND %s.%s = %d", alias, q(catalog.ColBranch), s.branch.ID,
+		alias, q(catalog.ColRevision), s.txTemp, alias, q(catalog.ColDeleted), deleted)
+}
+
+// runCheck runs a generated SELECT whose outer table stays physical and whose
+// other managed tables read through the branch; it reports the first row.
+func (s *Session) runCheck(x *rewrite.Ctx, sql string) (string, bool, error) {
+	st, err := x.ParseOne(sql)
+	if err != nil {
+		return "", false, fmt.Errorf("internal: %w (%s)", err, sql)
+	}
+	outer, _ := tableSourceOf(st.(*ast.SelectStmt).From)
+	if _, err := x.Rewrite(st, outer); err != nil {
+		return "", false, err
+	}
+	out, err := x.Restore(st)
+	if err != nil {
+		return "", false, err
+	}
+	r, err := s.exec(out, false)
+	if err != nil || r.RowNumber() == 0 {
+		return "", false, err
+	}
+	v, _ := r.GetString(0, 0)
+	return v, true, nil
+}
+
+// lockReferenced locks, in the parent's lock namespace, the parent keys that
+// the rows selected by `from`/`where` refer to through cols (mapped onto
+// parentCols): the PK lock when the FK references the parent's primary key
+// (the lock a parent DELETE takes), else the unique-value lock.
+func (s *Session) lockReferenced(pt *catalog.Table, cols, parentCols []string, from, where string) error {
+	const o = "`_bm_o`"
+	byParent := map[string]string{}
+	for i, pc := range parentCols {
+		byParent[strings.ToLower(pc)] = cols[i]
+	}
+	var exprs []string
+	var prefix key
+	var kinds []catalog.KeyKind
+	if strings.EqualFold(strings.Join(pt.PK, ","), strings.Join(parentCols, ",")) || sameSet(pt.PK, parentCols) {
+		for i, p := range pt.PK {
+			exprs = append(exprs, o+"."+q(byParent[strings.ToLower(p)]))
+			kinds = append(kinds, pt.PKKind[i])
+		}
+	} else {
+		var uk *catalog.UniqueKey
+		for _, u := range pt.Uniques {
+			if sameSet(u.Cols, parentCols) {
+				uk = u
+			}
+		}
+		if uk == nil {
+			return fmt.Errorf("internal: no key of %s matches %v", pt.Name, parentCols)
+		}
+		prefix = key{"\x00unique", uk.Name}
+		for i, c := range uk.Cols {
+			exprs = append(exprs, fmt.Sprintf(uk.Canon[i], o+"."+q(byParent[strings.ToLower(c)])))
+		}
+	}
+	r, err := s.exec(fmt.Sprintf("SELECT DISTINCT %s FROM %s WHERE %s", strings.Join(exprs, ", "), from, where), false)
+	if err != nil {
+		return err
+	}
+	var keys []key
+	for i := 0; i < r.RowNumber(); i++ {
+		k := append(key{}, prefix...)
+		for j := range exprs {
+			v, _ := r.GetString(i, j)
+			if kinds != nil {
+				if cv, err := canonicalKey(v, kinds[j]); err == nil {
+					v = cv
+				}
+			}
+			k = append(k, v)
+		}
+		keys = append(keys, k)
+	}
+	return s.lockKeys(pt, keys)
+}
+
+func sameSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	m := map[string]bool{}
+	for _, x := range a {
+		m[strings.ToLower(x)] = true
+	}
+	for _, x := range b {
+		if !m[strings.ToLower(x)] {
+			return false
+		}
+	}
+	return true
+}
+
+// checkChildFKs: every row this transaction wrote with a non-NULL foreign key
+// must find a visible parent. The parent key is locked first, with the lock a
+// parent DELETE takes, so a concurrent delete either sees this row or this
+// check sees the delete.
+func (s *Session) checkChildFKs(x *rewrite.Ctx, t *catalog.Table, fks []*catalog.ForeignKey) error {
+	if !s.fkChecks {
+		return nil
+	}
+	const o = "`_bm_o`"
+	for _, fk := range fks {
+		pt := s.p.cat.Table(fk.Parent)
+		if pt == nil {
+			return fmt.Errorf("internal: parent %s of %s is not managed", fk.Parent, t.Name)
+		}
+		var notNull, match, show []string
+		for i, c := range fk.Cols {
+			notNull = append(notNull, fmt.Sprintf("%s.%s IS NOT NULL", o, q(c)))
+			match = append(match, fmt.Sprintf("`_bm_p`.%s = %s.%s", q(fk.ParentCols[i]), o, q(c)))
+			show = append(show, fmt.Sprintf("%s.%s", o, q(c)))
+		}
+		where := s.ownRows(o, 0) + " AND " + strings.Join(notNull, " AND ")
+		from := q(t.Name) + " AS " + o
+		if err := s.lockReferenced(pt, fk.Cols, fk.ParentCols, from, where); err != nil {
+			return err
+		}
+		_, bad, err := s.runCheck(x, fmt.Sprintf("SELECT CONCAT_WS('-', %s) FROM %s WHERE %s AND NOT EXISTS (SELECT 1 FROM %s AS `_bm_p` WHERE %s) LIMIT 1",
+			strings.Join(show, ", "), from, where, q(pt.Name), strings.Join(match, " AND ")))
+		if err != nil {
+			return err
+		}
+		if bad {
+			return &mysql.MyError{Code: 1452, State: "23000", Message: "Cannot add or update a child row: a foreign key constraint fails (" + fk.Describe(s.p.cat.DB, t.Name) + ")"}
+		}
+	}
+	return nil
+}
+
+// checkParentFKs: rows this transaction deleted (tombstones) must not be
+// referenced by any visible child row.
+func (s *Session) checkParentFKs(x *rewrite.Ctx, t *catalog.Table) error {
+	if !s.fkChecks {
+		return nil
+	}
+	const o = "`_bm_o`"
+	for _, ref := range s.p.cat.Children(t.Name) {
+		where := s.ownRows(o, 1)
+		from := q(t.Name) + " AS " + o
+		// Deleted keys are PK-locked by the delete; a UNIQUE-key reference
+		// also needs the unique-value lock children take.
+		if !sameSet(t.PK, ref.FK.ParentCols) {
+			if err := s.lockReferenced(t, ref.FK.ParentCols, ref.FK.ParentCols, from, where); err != nil {
+				return err
+			}
+		}
+		var match []string
+		for i, c := range ref.FK.Cols {
+			match = append(match, fmt.Sprintf("`_bm_c`.%s = %s.%s", q(c), o, q(ref.FK.ParentCols[i])))
+		}
+		_, bad, err := s.runCheck(x, fmt.Sprintf("SELECT 1 FROM %s WHERE %s AND EXISTS (SELECT 1 FROM %s AS `_bm_c` WHERE %s) LIMIT 1",
+			from, where, q(ref.Child.Name), strings.Join(match, " AND ")))
+		if err != nil {
+			return err
+		}
+		if bad {
+			return &mysql.MyError{Code: 1451, State: "23000", Message: "Cannot delete or update a parent row: a foreign key constraint fails (" + ref.FK.Describe(s.p.cat.DB, ref.Child.Name) + ")"}
 		}
 	}
 	return nil
