@@ -513,8 +513,8 @@ func TestUnsupportedIsExplicit(t *testing.T) {
 	mustExec(t, a, "UPDATE customer SET city = 'CTAS' WHERE id = 1")
 	mustExec(t, a, "CREATE TABLE ctas AS SELECT id, city FROM customer WHERE id <= 2")
 	expect(t, rows(t, e.backend, "SELECT id, city FROM ctas ORDER BY id"), "1|CTAS", "2|Amsterdam")
-	_, err = a.ExecContext(ctx, "CREATE TABLE copy_like LIKE customer")
-	expectErr(t, err, 1235)
+	mustExec(t, a, "CREATE TABLE copy_like LIKE customer") // copies the application definition
+	expect(t, columns(t, e.backend, "SELECT * FROM copy_like"), "id", "name", "city")
 	// EXPLAIN variants the parser does not know run on the rewritten query.
 	for _, q := range []string{"EXPLAIN FORMAT=TREE SELECT * FROM customer WHERE city = 'Delft'", "EXPLAIN ANALYZE SELECT COUNT(*) FROM customer"} {
 		if r := rows(t, a, q); len(r) != 1 || !strings.Contains(r[0], "branch_id") {
