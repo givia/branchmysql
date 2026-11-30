@@ -69,7 +69,7 @@ func branchIndexParts(t *catalog.Table, parts []*ast.IndexPartSpecification) ([]
 		}
 		p.Desc = false
 		out = append(out, p)
-		if p.Length == 0 {
+		if p.Length <= 0 { // the parser uses -1 for "no prefix length"
 			listed[strings.ToLower(p.Column.Name.O)] = true
 		}
 	}

@@ -1384,3 +1384,49 @@ func TestRangeLocks(t *testing.T) {
 	}
 	mustExec(t, t1, "COMMIT")
 }
+
+func TestSQLPreparedAndCreateVariants(t *testing.T) {
+	e := newEnv(t, "bm_sqlprep", defaultOpts(), shopSchema, "customer", "orders")
+	ctx := context.Background()
+	integ := e.conn(t, "")
+	mustExec(t, integ, "BRANCH CREATE A")
+	a := e.conn(t, "A")
+
+	// PREPARE / EXECUTE go through the branch.
+	mustExec(t, a, "PREPARE upd FROM 'UPDATE customer SET city = ? WHERE id = ?'")
+	mustExec(t, a, "SET @c = 'Prepared', @i = 1")
+	mustExec(t, a, "EXECUTE upd USING @c, @i")
+	mustExec(t, a, "SET @q = 'SELECT city FROM customer WHERE id = ?'")
+	mustExec(t, a, "PREPARE sel FROM @q")
+	expect(t, rows(t, a, "EXECUTE sel USING @i"), "Prepared")
+	expect(t, rows(t, integ, "SELECT city FROM customer WHERE id = 1"), "Amsterdam")
+	_, err := a.ExecContext(ctx, "EXECUTE sel")
+	expectErr(t, err, 1210)
+	mustExec(t, a, "DEALLOCATE PREPARE sel")
+	_, err = a.ExecContext(ctx, "EXECUTE sel USING @i")
+	expectErr(t, err, 1243)
+
+	// CREATE TABLE ... LIKE copies the application's definition.
+	mustExec(t, integ, "CREATE TABLE customer_copy LIKE customer")
+	expect(t, columns(t, e.backend, "SELECT * FROM customer_copy"), "id", "name", "city")
+	mustExec(t, integ, "CREATE UNIQUE INDEX city_name ON customer (city, name)") // PK column after a listed one
+
+	// A new table with a foreign key to a branched table is branched itself.
+	mustExec(t, integ, "CREATE TABLE note (id INT PRIMARY KEY, customer_id INT, txt VARCHAR(20), FOREIGN KEY (customer_id) REFERENCES customer (id) ON DELETE CASCADE)")
+	mustExec(t, integ, "INSERT INTO note VALUES (1, 2, 'hi')")
+	mustExec(t, integ, "BRANCH CREATE B")
+	b := e.conn(t, "B")
+	_, err = b.ExecContext(ctx, "INSERT INTO note VALUES (2, 99, 'orphan')")
+	expectErr(t, err, 1452)
+	mustExec(t, b, "DELETE FROM customer WHERE id = 2")
+	expect(t, rows(t, b, "SELECT COUNT(*) FROM note"), "0")
+	expect(t, rows(t, integ, "SELECT COUNT(*) FROM note"), "1")
+
+	// autocommit = 0 with a passthrough statement before a write.
+	mustExec(t, a, "SET autocommit = 0")
+	rows(t, a, "EXPLAIN SELECT 1")
+	mustExec(t, a, "UPDATE customer SET name = 'AC0' WHERE id = 3")
+	mustExec(t, a, "COMMIT")
+	mustExec(t, a, "SET autocommit = 1")
+	expect(t, rows(t, a, "SELECT name FROM customer WHERE id = 3"), "AC0")
+}

@@ -49,6 +49,7 @@ type Session struct {
 	beConnID   int64
 
 	multiStmts  bool         // client enabled multi-statement queries
+	sqlPrep     map[string]*sqlPrepared
 	sqlMode     string       // session sql_mode as text
 	fkChecks    bool         // @@foreign_key_checks
 
@@ -553,7 +554,7 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 				return nil, err
 			}
 		}
-		if _, err := s.be.Execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
+		if err := s.beginBackend("DO 0"); err != nil {
 			return nil, err
 		}
 		r, err := s.passthrough(sql, args, false)
@@ -643,7 +644,23 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 			}
 		}
 		return s.passthrough(sql, args, binary)
+	case *ast.PrepareStmt:
+		return s.doPrepare(x, n, sql)
+	case *ast.ExecuteStmt:
+		return s.doExecute(n, sql)
+	case *ast.DeallocateStmt:
+		return s.doDeallocate(n, sql)
 	case *ast.CreateTableStmt:
+		if n.ReferTable != nil {
+			if src := x.ManagedTable(n.ReferTable); src != nil {
+				return s.doCreateLike(x, n, src)
+			}
+		}
+		for _, c := range n.Constraints {
+			if c.Tp == ast.ConstraintForeignKey && c.Refer != nil && x.ManagedTable(c.Refer.Table) != nil {
+				return s.doCreateWithFKs(x, n)
+			}
+		}
 		// CREATE TABLE ... AS SELECT reads through the branch: the SELECT is
 		// rewritten like any read, so the new table receives the visible rows.
 		if n.Select != nil && n.ReferTable == nil && x.ManagedTable(n.Table) == nil {
@@ -966,7 +983,19 @@ func (s *Session) implicitBegin() error {
 // session level, which the proxy's locking protocol relies on.
 func (s *Session) beginBackend(sql string) error {
 	if _, err := s.be.Execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
-		return err
+		// With autocommit = 0, a statement the proxy passes straight through
+		// (SHOW, EXPLAIN, ...) opens a backend transaction of its own. BEGIN
+		// would commit it implicitly; do that first, then set the level.
+		var me *mysql.MyError
+		if !errors.As(unwrapMyError(err), &me) || me.Code != 1568 {
+			return err
+		}
+		if _, err := s.be.Execute("COMMIT"); err != nil {
+			return err
+		}
+		if _, err := s.be.Execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
+			return err
+		}
 	}
 	_, err := s.be.Execute(sql)
 	return err
@@ -1201,6 +1230,7 @@ func (s *Session) doSet(n *ast.SetStmt, sql string, args []any) (*mysql.Result, 
 	if err != nil {
 		return nil, err
 	}
+	s.captureWarnings(r) // before the proxy's own reads of the new values
 	if acChanged {
 		s.autocommit = newAC
 	}
