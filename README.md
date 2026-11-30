@@ -84,18 +84,18 @@ and MySQL's own `mysql-test` files.
 
 ## What works, in one paragraph
 
-SELECT (with JOINs, subqueries, CTEs, aggregation, set operations, ORDER BY,
-LIMIT); single-table INSERT, UPDATE and DELETE (including ORDER BY/LIMIT and
-subqueries); INSERT IGNORE; INSERT … SELECT with AUTO_INCREMENT keys;
-`TRUNCATE` (per branch), `CREATE TABLE … AS SELECT`, `ANALYZE TABLE` and every
-`EXPLAIN` form; BEGIN/COMMIT/ROLLBACK, savepoints and autocommit on/off with
-atomic revision publication; multi-statement queries; logical primary-key row
-locks for every write path and `SELECT … FOR UPDATE/SHARE`; historical reads;
-prepared statements with binary-protocol results; TLS; LAST_INSERT_ID,
-affected rows, warnings and MySQL error codes; logical UNIQUE keys and
-foreign keys (RESTRICT/NO ACTION), enforced on the rows each branch can see.
-Isolation is **READ COMMITTED**. Range/gap locking, cascading foreign keys,
-REPLACE/ON DUPLICATE KEY UPDATE, multi-table DML and
-other DDL on branched tables are **refused with error 1235**, never silently
-approximated. See
-[docs/ARCHITECTURE.md §7–8](docs/ARCHITECTURE.md#7-compatibility-status).
+SELECT (JOINs, subqueries, CTEs, aggregation, set operations, every EXPLAIN
+form); INSERT, INSERT IGNORE, `ON DUPLICATE KEY UPDATE`, REPLACE and
+INSERT … SELECT; single- and multi-table UPDATE and DELETE; TRUNCATE (per
+branch); schema changes (`ALTER TABLE`, `CREATE/DROP INDEX`, `RENAME TABLE`;
+the schema is shared, data stays per branch); logical UNIQUE keys and foreign
+keys (RESTRICT, CASCADE, SET NULL), enforced on the rows each branch can see;
+BEGIN/COMMIT/ROLLBACK, savepoints and autocommit with atomic revision
+publication; READ COMMITTED and MySQL's default REPEATABLE READ; logical row
+locks for every write path and `SELECT … FOR UPDATE/SHARE`; multi-statement
+queries; historical reads; prepared statements with binary-protocol results;
+TLS; introspection (`SHOW CREATE TABLE`, `information_schema`) that shows the
+application's schema; LAST_INSERT_ID, affected rows, warnings and MySQL error
+codes. Range/gap locks, SERIALIZABLE, primary-key updates and views over
+branched tables are **refused with error 1235**, never silently approximated.
+See [docs/ARCHITECTURE.md §7–8](docs/ARCHITECTURE.md#7-compatibility-status).

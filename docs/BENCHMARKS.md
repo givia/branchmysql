@@ -97,4 +97,4 @@ physical rows exist. Costs follow the physical row count, as above.
 4. **Unresolved: the general plans grow with a hot key's history.** Range or
    non-PK queries that touch a row with millions of versions pay for all of
    them. The planned fix is a `superseded_at` revision set at publication, so
-   live reads skip superseded versions (ARCHITECTURE.md §8, item 13).
+   live reads skip superseded versions (ARCHITECTURE.md §8, item 11).

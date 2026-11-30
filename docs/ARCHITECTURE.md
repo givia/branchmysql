@@ -133,16 +133,38 @@ updated or deleted (one exception: our own *uncommitted* rows, see §5).
 
 | Statement | Execution |
 |---|---|
-| `INSERT … VALUES` | PK values must be literals (or omitted/NULL/DEFAULT/0 for AUTO_INCREMENT). Steps: lock each key; reject keys that are visible anywhere in the chain (1062, same message format as MySQL); drop our own uncommitted tombstones of those keys; insert with `branch_id, revision = temp, is_deleted = 0` appended. The original INSERT runs natively, so defaults, type conversion, AUTO_INCREMENT, `LAST_INSERT_ID()` and the OK packet are MySQL's own. `INSERT IGNORE` skips duplicates. |
-| `INSERT … SELECT` | Supported when the PK is an omitted AUTO_INCREMENT column (every row is new). The source SELECT is rewritten like any read. |
+| `INSERT … VALUES` | For each row: its primary key (literals; non-literal expressions such as `UUID()` are evaluated once; DEFAULT/omitted takes the column's literal default; AUTO_INCREMENT keys are generated). Lock each key, look for conflicts among the visible rows (the key, then each logical UNIQUE key in definition order), then insert natively with `branch_id, revision = temp, is_deleted = 0` appended: defaults, type conversion, AUTO_INCREMENT, `LAST_INSERT_ID()` and the OK packet are MySQL's own. A duplicate returns MySQL's 1062 message. |
+| `INSERT IGNORE` | Rows conflicting on the key or a UNIQUE key are skipped. |
+| `INSERT … ON DUPLICATE KEY UPDATE` | The conflicting row (key first, then UNIQUE keys, as MySQL) is copied into the branch, and a UNIQUE-key conflict aims the row at that row's key; MySQL then runs the upsert natively, so `VALUES()`, 1/2/0 affected rows and `LAST_INSERT_ID` behave as in MySQL. Assigning the primary key or a column a foreign key references is refused. |
+| `REPLACE` | Every conflicting row (key and UNIQUE keys) is tombstoned first, with foreign keys applied as for a DELETE, then the row is inserted; affected rows = deleted + inserted, as in MySQL. |
+| `INSERT … SELECT` | Omitted AUTO_INCREMENT key: one native INSERT … SELECT from the rewritten source. Otherwise the (rewritten) SELECT runs first and its rows take the per-row path above, so IGNORE / upserts / REPLACE work too. |
 | `UPDATE` (single table) | 1. Find the keys of visible rows matching WHERE/ORDER BY/LIMIT. 2. Lock them. 3. **Copy-up**: insert the now-visible version of each key into the branch as an uncommitted row (unless it already is one). 4. Run the application's UPDATE *natively*, restricted to those rows and re-checking WHERE. MySQL's own semantics therefore apply: left-to-right assignments, type conversion, matched vs changed counts, `CLIENT_FOUND_ROWS`, errors. |
 | `DELETE` (single table) | Same as UPDATE, with `SET is_deleted = 1` as the native step: the tombstone. |
-| `SELECT … FOR UPDATE / FOR SHARE` | Lock the keys of matching visible rows, plus the key from a full-PK equality even if no row exists yet. Then run a plain read. |
-| Logical UNIQUE | After INSERT, or an UPDATE that assigns a unique column, has written its rows: lock each value the transaction now holds (lock key = the value's collation weight, `WEIGHT_STRING`, so `Ann`/`ann` collide under a `_ci` collation), then look for another **visible** row with the same value and a different primary key. A conflict returns MySQL's message (`Duplicate entry 'x' for key 't.idx'`) and the savepoint rolls the statement back. `NULL`s never conflict. Unlike InnoDB, which checks row by row, the check runs once per statement, so swapping two values in one UPDATE succeeds. `INSERT IGNORE`/`UPDATE IGNORE` hitting a conflict is refused (1235). |
-| Logical foreign keys | `BRANCH MANAGE a b …` branches FK-linked tables together (refusing, with the list of missing tables, if a partner would stay unbranched), drops the physical constraints and keeps them as logical ones. **Child side** (INSERT, UPDATE of FK columns): lock the referenced parent key in the branch, with the same lock a parent DELETE takes, then require a visible parent, else MySQL's 1452 message. **Parent side** (DELETE): after tombstoning, a visible child still referencing the row gives 1451; `TRUNCATE` of a referenced table gives 1701. `SET foreign_key_checks = 0` disables both, as in MySQL. Only `RESTRICT`/`NO ACTION` rules and references to a primary or UNIQUE key are supported; `CASCADE`/`SET NULL`/`SET DEFAULT` tables are refused, as is updating a referenced UNIQUE column. |
+| Multi-table `UPDATE` / `DELETE` | For each branched target: find its keys with the original joins and WHERE (read through the branch), lock and copy them up; then run the statement natively with each target restricted to the transaction's rows while the other branched tables read through the branch (materialized for self-joins, which MySQL would otherwise refuse with 1093). A multi-table DELETE writes tombstones through a multi-table UPDATE (same row count). Deleting from branched and unbranched tables in one statement is refused. |
+| `TRUNCATE` | Tombstones every visible row in the session's branch (commits first, reports 0 rows). AUTO_INCREMENT is not reset (the counter is shared by all branches). |
+| `SELECT … FOR UPDATE / FOR SHARE` | Lock the keys of matching visible rows, plus the key from a full-PK equality even if no row exists yet. Then read the latest committed state. |
+| Logical UNIQUE | After a write: lock each value the transaction now holds (lock key = the value's collation weight, `WEIGHT_STRING`, so `Ann`/`ann` collide under a `_ci` collation), then look for another **visible** row with the same value and a different primary key (MySQL's 1062 message; the savepoint rolls the statement back). `NULL`s never conflict. Checked once per statement, not row by row, so swapping two values in one UPDATE succeeds. |
+| Logical foreign keys | `BRANCH MANAGE a b …` branches FK-linked tables together (refusing, with the list of missing tables, if a partner would stay unbranched), drops the physical constraints and keeps them as logical ones. **Child side** (INSERT, UPDATE of FK columns): lock the referenced parent key in the branch, with the same lock a parent DELETE takes, then require a visible parent (1452). **Parent side** (DELETE, REPLACE): `RESTRICT`/`NO ACTION` refuse while a visible child references the row (1451); `ON DELETE CASCADE` deletes those children in the branch, recursively up to MySQL's 15 levels; `ON DELETE SET NULL` clears their FK columns. `TRUNCATE` of a referenced table gives 1701. `SET foreign_key_checks = 0` disables all of it, as in MySQL. References must target a primary or UNIQUE key; updating a referenced column is refused (so `ON UPDATE` rules never fire). |
 
 A no-op UPDATE still copies the row up, so it creates a version identical to
 its parent. This is harmless: the version is already snapshot-isolated.
+
+### Schema changes
+
+The schema is shared by every branch (DDL changes the physical table); the
+data stays per branch. On branched tables:
+
+| Change | Handling |
+|---|---|
+| `ADD`/`MODIFY`/`CHANGE`/`RENAME`/`DROP COLUMN`, `ALTER COLUMN … DEFAULT`, table options, `CHECK` | passed through; metadata column names are reserved; dropping or renaming key, UNIQUE or FK columns is refused |
+| `ADD INDEX`, `CREATE INDEX` | rewritten to `(branch_id, cols…, pk…, revision DESC)`; the original columns are recorded for introspection |
+| `ADD UNIQUE`, `CREATE UNIQUE INDEX` | validated against the visible rows of **every** branch (1062 naming the branch on a duplicate), then a plain index plus a logical UNIQUE key |
+| `DROP INDEX`, `RENAME INDEX`, `DROP FOREIGN KEY`, `RENAME TABLE` / `ALTER … RENAME` | metadata follows (foreign keys pointing at a renamed table too) |
+| primary key changes, adding foreign keys, FULLTEXT/SPATIAL, partitioning, other engines | refused (1235) |
+
+`ANALYZE TABLE` is passed through; `CREATE TABLE … AS SELECT` copies the
+branch's visible rows; `CREATE TABLE … LIKE` a branched table and views over
+branched tables are refused.
 
 ## 5. Transactions
 
@@ -169,43 +191,45 @@ its parent. This is harmless: the version is already snapshot-isolated.
   `SAVEPOINT _bm_stmt`, so a failing statement leaves nothing behind
   (statement atomicity). `autocommit = 0` is tracked. Deadlock (1213) aborts the
   transaction as in MySQL, and the proxy resets its state.
-* The server status flags sent to the client (`IN_TRANS`, `AUTOCOMMIT`) come
-  from the proxy's own transaction state, not from its internal statements.
+* The server status flags sent to the client (`IN_TRANS`, `AUTOCOMMIT`,
+  `NO_BACKSLASH_ESCAPES`) come from the proxy's own state, not from its
+  internal statements.
 
 ### Isolation semantics (explicit)
 
-The backend sessions run at **READ COMMITTED**, and the proxy provides
-READ COMMITTED semantics:
+The proxy tracks the isolation level as MySQL does: the session level (MySQL's
+default REPEATABLE READ unless changed), one-shot `SET TRANSACTION ISOLATION
+LEVEL`, and `@@transaction_isolation`, which reports what the application set.
+Backend transactions themselves always run at READ COMMITTED, because the
+proxy's own reads (key lookups, re-reads after a lock) need the latest
+committed state.
 
 | Property | Provided |
 |---|---|
-| Dirty reads | never: other transactions' rows are invisible (InnoDB) and their temp revisions never become visible |
+| Dirty reads | never on branched tables (other transactions' rows are invisible and their temp revisions are never published) |
 | Read-your-own-writes | yes |
-| Each statement sees | latest committed state of its own branch + own writes; ancestors frozen at fork revisions |
-| Lost updates (`UPDATE … SET v = v + 1`, read-lock-modify with FOR UPDATE) | prevented: writers of a logical row in a branch serialize on its lock record and re-read the committed winner (tested with 8 concurrent writers) |
-| Non-repeatable reads / phantoms between statements of one transaction | **possible** (as in InnoDB READ COMMITTED) |
-| REPEATABLE READ / SERIALIZABLE | **not provided**. `SET [SESSION] TRANSACTION ISOLATION LEVEL …` or `transaction_isolation` to anything but READ COMMITTED fails with 1235. `@@transaction_isolation` honestly reports `READ-COMMITTED`. |
-| Atomic, ordered revision publication | yes (§5) |
+| REPEATABLE READ (default) | plain reads in a transaction see the own branch as of a **snapshot revision** pinned at the first plain read (or at `START TRANSACTION WITH CONSISTENT SNAPSHOT`), plus the transaction's own rows; ancestors are frozen at fork revisions anyway. Locking reads (`FOR UPDATE/SHARE`) and writes read the latest committed state, exactly like InnoDB's "current reads", so a transaction that updates a row then sees the row as updated from the latest version (tested against InnoDB's documented behavior) |
+| READ COMMITTED | each statement sees the latest committed state + own writes |
+| READ UNCOMMITTED | served as READ COMMITTED on branched tables (stricter, never dirty) |
+| SERIALIZABLE | **refused** (1235); sessions defaulting to it run at REPEATABLE READ |
+| Lost updates (`UPDATE … SET v = v + 1`, read-lock-modify with FOR UPDATE) | prevented at every level: writers of a logical row in a branch serialize on its lock record and re-read the committed winner (tested with 8 concurrent writers) |
+| Phantoms for writes and locking reads | possible: no range/gap locks (§6) |
+| Atomic, ordered revision publication | yes |
 
-> **Unresolved:** MySQL's *default* is REPEATABLE READ. An application that
-> silently relies on RR snapshots (re-reading inside a transaction and
-> expecting the same answer) gets READ COMMITTED behavior. Implementing RR
-> needs a transaction-wide snapshot of the own branch (pin the branch head at
-> the first read and filter `revision <= pinned` plus own temp rows). That
-> works for reads, but writes must then detect conflicting newer commits
-> (first-committer-wins), which InnoDB RR itself does not do. It is a design
-> decision still to be made.
+**Limitation:** inside a transaction, *unbranched* tables read at READ
+COMMITTED (the backend transaction's level), not at the session's level.
+Autocommit statements on them run at the session's level natively.
 
 ## 6. Locking
 
 | Kind | Status |
 |---|---|
-| **Primary-key row locks** | Implemented with logical lock records `_bm_locks(table_id, branch_id, lock_key)`, X-locked through `INSERT … ON DUPLICATE KEY UPDATE`. Every write path (INSERT, UPDATE, DELETE, SELECT FOR UPDATE/SHARE) takes them before reading the row it will write. They live in the *writer's branch*, so the same inherited row written in sibling branches never blocks (tested). Ancestor rows are never locked. Keys are locked in sorted order within a statement. |
+| **Primary-key row locks** | Implemented with logical lock records `_bm_locks(table_id, branch_id, lock_key)`, X-locked through `INSERT … ON DUPLICATE KEY UPDATE`. Every write path takes them before reading the row it will write. They live in the *writer's branch*, so the same inherited row written in sibling branches never blocks (tested). Ancestor rows are never locked. Keys are locked in sorted order within a statement. |
 | Lock on a missing key | Full-PK equality `FOR UPDATE` and every INSERT lock the key whether or not it exists, so concurrent inserts of the same key serialize (tested: exactly one of 6 succeeds). |
-| Unique-value locks | Same lock table, keyed by (table, branch, index, value weight): concurrent writers of one value in one branch serialize, and the later one sees the earlier commit (tested: exactly one of 6 concurrent inserts of the same email succeeds). |
+| Unique-value locks | Same lock table, keyed by (table, branch, index, value weight): concurrent writers of one value in one branch serialize (tested). |
+| Foreign-key locks | A child write locks the referenced parent key (PK or unique-value lock), the same lock a parent DELETE takes, so a child insert and a parent delete serialize in either order (tested both ways). |
 | FOR SHARE | Treated as exclusive (correct but less concurrent). |
 | **Range locks / gap locks / next-key locks** | **Not implemented.** `FOR UPDATE` with a range predicate locks the rows it returns and nothing else. A concurrent insert into the range is not blocked. |
-| Phantom prevention | Only for full-PK equality. Not for ranges. |
 | NOWAIT / SKIP LOCKED / WAIT n, FOR UPDATE over joins | Refused (1235). |
 | Deadlocks | Lock records are InnoDB rows, so InnoDB detects cycles and returns 1213. The proxy resets its transaction state. The commit-phase branch-row lock is always taken last and its holder never waits on key locks, so it cannot be part of a cycle. |
 
@@ -219,62 +243,52 @@ not locked by anyone is safe but not implemented.
 | Handshake/auth | `mysql_native_password` (default) or `caching_sha2_password`. Users are proxy users; the backend uses its own credentials. The branch is chosen by logging in as `user+branch`. The client's handshake collation, `CLIENT_FOUND_ROWS`, connection attributes and (for interactive clients) `interactive_timeout` are applied to the backend session. |
 | TLS | client TLS with a configured certificate (`-tls-cert/-tls-key`) or a self-signed one generated at start-up. A TLS client gets a TLS backend leg too (backend certificate not verified). `SHOW STATUS LIKE 'Ssl%'` describes the backend leg. |
 | COM_QUERY | yes. Multi-statement queries work when the client enables them (handshake flag or `COM_SET_OPTION`): each statement runs through the normal path, results are returned in order, and execution stops at the first error. Without the flag the answer is MySQL's own syntax error, with nothing executed. |
-| Prepared statements | yes. COM_STMT_PREPARE counts `?` with the parser. Execute binds the values as literals into the AST, rewrites, and runs through a backend server-side prepare, so rows come back in the **binary protocol** with MySQL's own metadata. Prepare reports 0 result columns (drivers that need result metadata at prepare time, e.g. some JDBC paths, are untested). Binary DATE/TIME parameters are decoded (implemented but untested: go-sql-driver sends times as strings). |
-| Result metadata | forwarded unchanged from MySQL. Columns of rewritten queries would report the internal derived table as `org_table` and no schema. The proxy restores `schema`, `org_table` and `PRI_KEY` for columns of managed tables (checked with `mysql --column-type-info`). `NO_DEFAULT_VALUE` and secondary-index `PART_KEY` flags are still missing. Unaliased expression columns keep MySQL's names (the original text, e.g. `a+1`), not the rewritten text. |
-| Error codes | backend errors forwarded unchanged. Proxy errors use MySQL codes: 1062 duplicate, 1054 unknown column, 1235 not supported, 1792 read-only historical session. |
-| Affected rows, LAST_INSERT_ID, AUTO_INCREMENT | MySQL's own, because the final step is native. `CLIENT_FOUND_ROWS` is propagated to the backend connection. AUTO_INCREMENT counters are shared by all branches (globally unique ids, gaps per branch). |
-| OK-packet info string ("Rows matched: …", "Records: …") | forwarded (two go-mysql patches) |
-| Warnings | warning counts forwarded for OK packets and result sets. When the proxy runs statements of its own after the user's (COMMIT, unique checks, auto-manage), it captures the user statement's warnings first and answers `SHOW WARNINGS` / `SHOW COUNT(*) WARNINGS` itself. Rows skipped by `INSERT IGNORE` in the proxy produce no warning. |
-| Session variables, `USE`, `SHOW` | passed through |
+| Prepared statements | yes. COM_STMT_PREPARE counts `?` with the parser. Execute binds the values as literals into the AST, rewrites, and runs through a backend server-side prepare, so rows come back in the **binary protocol** with MySQL's own metadata. Prepare reports 0 result columns (drivers that need result metadata at prepare time, e.g. some JDBC paths, are untested). Long-data parameters work (go-mysql patch). |
+| Result metadata | forwarded from MySQL. For columns of branched tables the proxy restores `schema`, `org_table` and `PRI_KEY` (the rewrite would report the internal derived table). Unaliased expression columns keep MySQL's names (the original text, e.g. `a+1`). `NO_DEFAULT_VALUE` and secondary-index `PART_KEY` flags are missing. |
+| Error codes | backend errors forwarded unchanged. Proxy errors use MySQL's codes and messages: 1062, 1054, 1451, 1452, 1701, 1792 (read-only historical session), 3008 (cascade depth), 1235 (not supported). |
+| Affected rows, LAST_INSERT_ID, AUTO_INCREMENT | MySQL's own, because the final step is native. AUTO_INCREMENT counters are shared by all branches (globally unique ids, gaps per branch). |
+| OK-packet info string, warnings | forwarded. When the proxy runs statements of its own after the user's (COMMIT, constraint checks, auto-manage), it captures the user statement's warnings first and answers `SHOW WARNINGS` / `SHOW COUNT(*) WARNINGS` itself. |
+| Session variables, `USE`, `SHOW` | passed through (introspection of branched tables: below) |
 | Connection pooling | none in the proxy (1:1). Client-side pools work normally. COM_RESET_CONNECTION rolls back. The proxy enforces the session's `wait_timeout` on idle clients and closes the client when its backend connection dies, so drivers discard dead connections as they would with MySQL. |
-| DDL and utility statements | allowed on unmanaged tables (proxy commits its transaction first). On branched tables: `TRUNCATE` empties the table **in the session's branch** (tombstones; AUTO_INCREMENT is not reset); `CREATE TABLE … AS SELECT` copies the branch's visible rows; `ANALYZE TABLE` is passed through; every `EXPLAIN` form (including `FORMAT=TREE` and `ANALYZE`, which the TiDB parser doesn't know) shows the plan of the rewritten query. Any other DDL naming a managed table (`ALTER`, `CREATE INDEX`, views, `CREATE TABLE … LIKE`) is refused. |
-| Schema introspection | `SHOW CREATE TABLE`, `SHOW COLUMNS` and `information_schema` **expose the metadata columns** (COM_FIELD_LIST filters them). ORMs that introspect will see them. The `_bm_*` metadata tables can be moved out of the application schema with `-meta-db`. |
-| Views, stored routines, triggers | **unsafe**: their bodies run inside MySQL and read physical rows. Creating views over managed tables is refused. Existing views and `CALL` are not analyzed. Managing a table with triggers is refused. |
-| Logical UNIQUE | implemented (see §4). UNIQUE indexes on a column prefix are refused. |
-| Foreign keys | implemented for `RESTRICT`/`NO ACTION` (see §4). `CASCADE`, `SET NULL` and `SET DEFAULT` rules are refused when branching the table. |
-| `ONLY_FULL_GROUP_BY` | MySQL accepts `SELECT name … GROUP BY id` when `id` is the primary key. After rewriting, the physical key includes `branch_id` and `revision`, so MySQL rejects it (1055). The proxy then retries that rewritten query once without `ONLY_FULL_GROUP_BY`, so such queries work; a query that is genuinely invalid under the mode, on branched tables, is accepted too. |
-| REPLACE, ON DUPLICATE KEY UPDATE, PK updates, multi-table UPDATE/DELETE, INSERT … SELECT with explicit PKs, non-literal PK values, LOAD DATA, PARTITION selection | refused with 1235 |
+| Schema introspection | `SHOW [FULL] COLUMNS`/`DESCRIBE`, `SHOW INDEX` and `SHOW CREATE TABLE` show the application's schema: no metadata columns or internal indexes, the logical primary key, the original index columns, `UNIQUE KEY`s and logical foreign keys (`SHOW CREATE TABLE` output recreates the original table; tested). `information_schema` `COLUMNS`, `STATISTICS`, `KEY_COLUMN_USAGE`, `TABLE_CONSTRAINTS` and `REFERENTIAL_CONSTRAINTS` are rewritten the same way. In `STATISTICS`, `SEQ_IN_INDEX` is shifted by one and `NON_UNIQUE` is 1 for logical UNIQUE keys. Use `-meta-db` to keep the `_bm_*` tables out of the application schema. |
+| `ONLY_FULL_GROUP_BY` | MySQL accepts `SELECT name … GROUP BY id` when `id` is the primary key. After rewriting, the physical key includes `branch_id` and `revision`, so MySQL rejects it (1055). The proxy then retries that rewritten query once without `ONLY_FULL_GROUP_BY`; a query that is genuinely invalid under the mode, on branched tables, is accepted too. |
+| Views, stored routines, triggers | **unsafe**: their bodies run inside MySQL and read physical rows. Creating views over branched tables is refused. Existing views and `CALL` are not analyzed. Branching a table with triggers is refused. |
+| Refused with 1235 | primary key updates, SERIALIZABLE, range/gap locking clauses (`NOWAIT`, `SKIP LOCKED`, FOR UPDATE over joins), `LOAD DATA` into branched tables, PARTITION selection, views over branched tables, the DDL listed in §4 |
 | Statements the parser cannot parse | passed through if their text names no managed table, otherwise refused |
 
-## 8. Open correctness issues
+## 8. Open issues
 
-1. **Isolation is READ COMMITTED** (see §5), not MySQL's default REPEATABLE READ.
-2. **No range, gap or next-key locking.** Range `FOR UPDATE` and range
+1. **No range, gap or next-key locking.** Range `FOR UPDATE` and range
    UPDATE/DELETE do not prevent phantoms. An UPDATE's candidate set is
-   computed before its locks are granted. Rows that start matching because
-   another transaction commits while we wait are missed, like InnoDB's RC
-   semi-consistent read. Rows that stop matching are filtered by the re-check.
-3. **Cascading foreign keys** (`ON DELETE CASCADE`, `SET NULL`, `SET DEFAULT`
-   and `ON UPDATE` actions) are not implemented: tables using them can't be
-   branched yet. They would be proxy-driven writes on the child tables.
-   `RESTRICT`/`NO ACTION` foreign keys and logical UNIQUE keys are enforced
-   (§4). Both are checked once per statement, not row by row. Branching
-   FK-linked tables is several DDL statements and is not atomic.
-4. **String primary keys under case-insensitive collations.** PK lock keys use the
-   value's bytes, so `'a'` and `'A'` take different locks while MySQL treats
-   them as equal. Concurrent inserts differing only in case can both pass the
-   duplicate check. Integer keys are exact.
-5. **Metadata in introspection** (§7). ORMs reading `information_schema`
-   see `branch_id/revision/is_deleted`.
-6. **Views, stored routines and existing triggers** bypass rewriting.
-7. **Stored routines** (`CREATE PROCEDURE … BEGIN … END`) can't be parsed
-   by the TiDB parser, so multi-statement scripts containing them fail with a
-   syntax error. Out of scope for now; their bodies would bypass rewriting
-   anyway (item 6).
-8. **The catalog is per proxy process.** Managing a table through one proxy
-   is not seen by another running proxy until it restarts. Branch rows are
-   immutable apart from `head_revision` and are reloaded on a miss.
-9. **CTE name shadowing** is approximate. A CTE named like a managed table
+   computed before its locks are granted; rows that start matching because
+   another transaction commits while we wait are missed (like InnoDB's RC
+   semi-consistent read). Rows that stop matching are filtered by the
+   re-check.
+2. **Unbranched tables in transactions** read at READ COMMITTED (§5).
+3. **Constraints are checked once per statement**, not row by row (UNIQUE,
+   foreign keys). Statements that MySQL would reject half-way (a swap of
+   UNIQUE values) succeed. Under concurrency an upsert can fail with 1062
+   where MySQL would have updated (two sessions inserting the same new UNIQUE
+   value through `ON DUPLICATE KEY UPDATE` at the same time).
+4. **String primary keys under case-insensitive collations.** PK lock keys
+   use the value's bytes, so `'a'` and `'A'` take different locks while MySQL
+   treats them as equal. Integer keys are exact; UNIQUE keys use collation
+   weights and are exact.
+5. **Views, stored routines and existing triggers** bypass rewriting. The
+   TiDB parser can't parse `CREATE PROCEDURE … BEGIN … END`.
+6. **Branching FK-linked tables is not atomic**: it is several DDL
+   statements, and a failure part-way leaves some constraints converted.
+7. **The catalog is per proxy process.** DDL through one proxy is not seen by
+   another running proxy until it restarts. Branch rows are immutable apart
+   from `head_revision` and are reloaded on a miss.
+8. **CTE name shadowing** is approximate. A CTE named like a managed table
    hides the managed table in the whole statement, not only in its scope.
-10. **Expression PKs**: a PK value given as a non-literal expression, or an
-    omitted PK column (other than AUTO_INCREMENT) whose default is an
-    expression, is refused rather than evaluated. Literal defaults work.
-11. **Copy-up of no-op updates** creates a version (harmless semantically; it
-    costs space).
-12. **Full scans** with `latest`/`notexists` cost (1 + depth) index reads per
+9. **Copy-up of no-op updates** creates a version (harmless semantically; it
+   costs space).
+10. **Full scans** with `latest`/`notexists` cost (1 + depth) index reads per
     physical version. `window` is cheaper for those. A planner choosing per
     query is future work.
-13. **Visibility cost grows with history *for non-PK predicates***: every
+11. **Visibility cost grows with history for non-PK predicates**: every
     version matching the predicate is a candidate. A `superseded_at` column
     maintained at publication (valid-time interval) would let live own-branch
     reads skip superseded versions entirely. This is the main performance
