@@ -61,28 +61,40 @@ Every flag also has an environment variable (`BM_LISTEN`, `BM_BACKEND`, …; see
 `cmd/branchmysql/main.go`). The proxy creates its metadata tables
 (`_bm_branches`, `_bm_tables`, `_bm_locks`) in the `-db` database on start.
 
+Other useful flags: `-meta-db <schema>` keeps the `_bm_*` metadata tables out
+of the application schema, `-tls-cert/-tls-key` (or `-no-tls`) configure client
+TLS, `-v` logs the SQL the proxy generates.
+
 ## Tests and benchmarks
 
 ```sh
 docker compose up -d mysql
 export BM_TEST_BACKEND='root:root@tcp(127.0.0.1:13306)/'
-go test ./test/integration/ -v        # starts the proxy in-process, uses go-sql-driver/mysql
-go run ./bench -out bench/results/results.md
-scripts/cli-acceptance.sh             # needs the compose proxy too
+go test ./internal/... ./test/integration/ -v  # proxy in-process, go-sql-driver/mysql
+go test ./test/tpch -v -timeout 60m            # TPC-H differential test (see below)
+go run ./bench -out bench/results/results.md   # benchmarks
+scripts/cli-acceptance.sh                      # stock mysql CLI (needs the compose proxy)
+test/mtr/run.sh && test/mtr/triage.py          # MySQL's own regression suite
 ```
 
 No local Go? Run the same commands in `golang:1.26` with `--network host`.
+[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) has the results of the
+compatibility suites: TPC-H differential, the go-sql-driver/mysql test suite,
+and MySQL's own `mysql-test` files.
 
 ## What works, in one paragraph
 
 SELECT (with JOINs, subqueries, CTEs, aggregation, set operations, ORDER BY,
 LIMIT); single-table INSERT, UPDATE and DELETE (including ORDER BY/LIMIT and
 subqueries); INSERT IGNORE; INSERT … SELECT with AUTO_INCREMENT keys;
-BEGIN/COMMIT/ROLLBACK, savepoints and autocommit on/off with atomic revision
-publication; logical primary-key row locks for every write path and
-`SELECT … FOR UPDATE/SHARE`; historical reads; prepared statements with
-binary-protocol results; LAST_INSERT_ID, affected rows and MySQL error codes.
-Isolation is **READ COMMITTED**. Range/gap locking, logical UNIQUE and foreign
-keys, REPLACE/ON DUPLICATE KEY UPDATE, multi-table DML and DDL on branched
-tables are **refused with error 1235**, never silently approximated. See
+`TRUNCATE` (per branch), `CREATE TABLE … AS SELECT`, `ANALYZE TABLE` and every
+`EXPLAIN` form; BEGIN/COMMIT/ROLLBACK, savepoints and autocommit on/off with
+atomic revision publication; multi-statement queries; logical primary-key row
+locks for every write path and `SELECT … FOR UPDATE/SHARE`; historical reads;
+prepared statements with binary-protocol results; TLS; LAST_INSERT_ID,
+affected rows, warnings and MySQL error codes; logical UNIQUE keys, enforced on
+the rows each branch can see. Isolation is **READ COMMITTED**. Range/gap
+locking, foreign keys, REPLACE/ON DUPLICATE KEY UPDATE, multi-table DML and
+other DDL on branched tables are **refused with error 1235**, never silently
+approximated. See
 [docs/ARCHITECTURE.md §7–8](docs/ARCHITECTURE.md#7-compatibility-status).

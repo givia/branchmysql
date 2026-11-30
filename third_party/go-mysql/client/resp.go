@@ -46,6 +46,15 @@ func (c *Conn) handleOKPacket(data []byte) (*mysql.Result, error) {
 		pos += 2
 	}
 
+	if c.capability&mysql.CLIENT_SESSION_TRACK == 0 && pos < len(data) {
+		// BranchMySQL patch: without session tracking, MySQL still sends the
+		// info length-prefixed (net_store_data), whatever the protocol docs
+		// say. Copied: data is a reused buffer.
+		if l, _, n := mysql.LengthEncodedInt(data[pos:]); n > 0 && pos+n+int(l) <= len(data) {
+			r.StatusMessage = string(data[pos+n : pos+n+int(l)])
+		}
+	}
+
 	if c.capability&mysql.CLIENT_SESSION_TRACK > 0 {
 		// info string is always present when CLIENT_SESSION_TRACK is negotiated.
 		// Example: "Records: 3  Duplicates: 0  Warnings: 0"

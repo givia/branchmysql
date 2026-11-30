@@ -61,6 +61,63 @@ type Table struct {
 	PK      []string  // logical primary key columns
 	PKKind  []KeyKind // one per PK column
 	AutoInc string    // auto-increment column, if any
+	// PKDefault holds each PK column's literal default (nil: none, or an
+	// expression default). Used when an INSERT omits the column or says DEFAULT.
+	PKDefault []*string
+	// Uniques are the table's logical UNIQUE keys. Physically they are plain
+	// indexes (several versions of a row share the value); the proxy enforces
+	// uniqueness among the rows visible in each branch.
+	Uniques []*UniqueKey
+}
+
+// UniqueKey is one logical UNIQUE constraint.
+type UniqueKey struct {
+	Name string
+	Cols []string
+	// Canon holds, per column, a SQL expression template (with %s for the
+	// column) that maps equal values (under the column's collation) to equal
+	// strings; used for lock keys.
+	Canon []string
+}
+
+// TouchedBy reports whether assigning the named columns can change the key.
+func (u *UniqueKey) TouchedBy(cols map[string]bool) bool {
+	for _, c := range u.Cols {
+		if cols[strings.ToLower(c)] {
+			return true
+		}
+	}
+	return false
+}
+
+func canonExpr(dataType string) string {
+	switch strings.ToLower(dataType) {
+	case "char", "varchar", "tinytext", "text", "mediumtext", "longtext", "enum", "set":
+		return "HEX(WEIGHT_STRING(%s))" // collation-aware: 'Ann' and 'ann' agree under _ci
+	case "binary", "varbinary", "tinyblob", "blob", "mediumblob", "longblob":
+		return "HEX(%s)"
+	}
+	return "CAST(%s AS CHAR)"
+}
+
+func encodeUniques(us []*UniqueKey) string {
+	var parts []string
+	for _, u := range us {
+		parts = append(parts, u.Name+":"+strings.Join(u.Cols, ","))
+	}
+	return strings.Join(parts, ";")
+}
+
+func decodeUniques(s string) []*UniqueKey {
+	var out []*UniqueKey
+	for _, part := range strings.Split(s, ";") {
+		name, cols, ok := strings.Cut(part, ":")
+		if !ok || name == "" {
+			continue
+		}
+		out = append(out, &UniqueKey{Name: name, Cols: strings.Split(cols, ",")})
+	}
+	return out
 }
 
 // PKIndex returns the position of column c in the logical PK, or -1.
@@ -145,6 +202,7 @@ func (c *Catalog) Bootstrap(conn *client.Conn) error {
 			id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
 			name VARCHAR(64) NOT NULL,
 			pk_columns VARCHAR(1024) NOT NULL,
+			unique_keys VARCHAR(4096) NOT NULL DEFAULT '',
 			managed_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
 			UNIQUE KEY name_uq (name)
 		) ENGINE=InnoDB`,
@@ -161,6 +219,20 @@ func (c *Catalog) Bootstrap(conn *client.Conn) error {
 			return fmt.Errorf("bootstrap: %w", err)
 		}
 	}
+	// Metadata created by an older version lacks unique_keys.
+	meta := c.MetaDB
+	if meta == "" {
+		meta = c.DB
+	}
+	r, err := conn.Execute(`SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = 'unique_keys'`, meta, TablesTable)
+	if err != nil {
+		return err
+	}
+	if n, _ := r.GetInt(0, 0); n == 0 {
+		if _, err := conn.Execute(`ALTER TABLE ` + c.T(TablesTable) + ` ADD COLUMN unique_keys VARCHAR(4096) NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
 	return c.Load(conn)
 }
 
@@ -169,7 +241,7 @@ func (c *Catalog) Load(conn *client.Conn) error {
 	if err := c.loadBranches(conn); err != nil {
 		return err
 	}
-	r, err := conn.Execute(`SELECT id, name, pk_columns FROM ` + c.T(TablesTable))
+	r, err := conn.Execute(`SELECT id, name, pk_columns, unique_keys FROM ` + c.T(TablesTable))
 	if err != nil {
 		return err
 	}
@@ -178,7 +250,8 @@ func (c *Catalog) Load(conn *client.Conn) error {
 		id, _ := r.GetInt(i, 0)
 		name, _ := r.GetString(i, 1)
 		pkcols, _ := r.GetString(i, 2)
-		t, err := describeManaged(conn, c.DB, name, strings.Split(pkcols, ","))
+		uks, _ := r.GetString(i, 3)
+		t, err := describeManaged(conn, c.DB, name, strings.Split(pkcols, ","), decodeUniques(uks))
 		if err != nil {
 			return err
 		}
@@ -296,6 +369,7 @@ func (c *Catalog) CreateBranch(conn *client.Conn, name string, parent *Branch) (
 type colInfo struct {
 	name, dataType, extra, columnType string
 	generated                         bool
+	def                               *string
 }
 
 type indexInfo struct {
@@ -307,7 +381,7 @@ type indexInfo struct {
 }
 
 func describeColumns(conn *client.Conn, db, table string) ([]colInfo, error) {
-	r, err := conn.Execute(`SELECT COLUMN_NAME, DATA_TYPE, EXTRA, COLUMN_TYPE, GENERATION_EXPRESSION
+	r, err := conn.Execute(`SELECT COLUMN_NAME, DATA_TYPE, EXTRA, COLUMN_TYPE, GENERATION_EXPRESSION, COLUMN_DEFAULT
 		FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
 		ORDER BY ORDINAL_POSITION`, db, table)
 	if err != nil {
@@ -322,6 +396,10 @@ func describeColumns(conn *client.Conn, db, table string) ([]colInfo, error) {
 		ci.columnType, _ = r.GetString(i, 3)
 		gen, _ := r.GetString(i, 4)
 		ci.generated = gen != ""
+		if isNull, _ := r.IsNull(i, 5); !isNull && !strings.Contains(strings.ToUpper(ci.extra), "DEFAULT_GENERATED") {
+			d, _ := r.GetString(i, 5)
+			ci.def = &d
+		}
 		cols = append(cols, ci)
 	}
 	if len(cols) == 0 {
@@ -378,7 +456,7 @@ func keyKind(dataType, columnType string) (KeyKind, bool) {
 	return 0, false
 }
 
-func describeManaged(conn *client.Conn, db, name string, pk []string) (*Table, error) {
+func describeManaged(conn *client.Conn, db, name string, pk []string, uniques []*UniqueKey) (*Table, error) {
 	cols, err := describeColumns(conn, db, name)
 	if err != nil {
 		return nil, err
@@ -402,6 +480,17 @@ func describeManaged(conn *client.Conn, db, name string, pk []string) (*Table, e
 		}
 		k, _ := keyKind(ci.dataType, ci.columnType)
 		t.PKKind = append(t.PKKind, k)
+		t.PKDefault = append(t.PKDefault, ci.def)
+	}
+	for _, u := range uniques {
+		for _, c := range u.Cols {
+			ci, ok := types[strings.ToLower(c)]
+			if !ok {
+				return nil, fmt.Errorf("managed table %s: unique column %s missing", name, c)
+			}
+			u.Canon = append(u.Canon, canonExpr(ci.dataType))
+		}
+		t.Uniques = append(t.Uniques, u)
 	}
 	return t, nil
 }
@@ -468,6 +557,7 @@ func (c *Catalog) ManageTable(conn *client.Conn, name string) error {
 	}
 	var pk []string
 	var alters []string
+	var uniques []*UniqueKey
 	for _, ix := range indexes {
 		if ix.name == "PRIMARY" {
 			for _, col := range ix.columns {
@@ -479,7 +569,14 @@ func (c *Catalog) ManageTable(conn *client.Conn, name string) error {
 			return unsupported(fmt.Sprintf("index '%s' (%s or functional index) on a branched table", ix.name, ix.kind))
 		}
 		if ix.unique {
-			return unsupported(fmt.Sprintf("secondary UNIQUE index '%s': logical uniqueness across branches is not enforced yet", ix.name))
+			u := &UniqueKey{Name: ix.name}
+			for _, col := range ix.columns {
+				if strings.Contains(col, "(") {
+					return unsupported(fmt.Sprintf("UNIQUE index '%s' on a column prefix", ix.name))
+				}
+				u.Cols = append(u.Cols, unquoteIdent(col))
+			}
+			uniques = append(uniques, u)
 		}
 	}
 	if len(pk) == 0 {
@@ -535,7 +632,7 @@ func (c *Catalog) ManageTable(conn *client.Conn, name string) error {
 		qn, QuoteIdent(ColBranch), QuoteIdent(ColRevision))); err != nil {
 		return err
 	}
-	if _, err := conn.Execute(fmt.Sprintf("INSERT INTO %s (name, pk_columns) VALUES (?, ?)", c.T(TablesTable)), name, strings.Join(pk, ",")); err != nil {
+	if _, err := conn.Execute(fmt.Sprintf("INSERT INTO %s (name, pk_columns, unique_keys) VALUES (?, ?, ?)", c.T(TablesTable)), name, strings.Join(pk, ","), encodeUniques(uniques)); err != nil {
 		return err
 	}
 	return c.Load(conn)

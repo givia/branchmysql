@@ -49,6 +49,14 @@ type Session struct {
 	beConnID   int64
 
 	multiStmts  bool         // client enabled multi-statement queries
+	sqlMode     string       // session sql_mode as text
+
+	// Warnings of the user's statement when the proxy ran statements of its
+	// own after it (COMMIT, checks, ALTER for auto-manage): MySQL's
+	// SHOW WARNINGS would describe those instead.
+	pendingWarnings *mysql.Result
+	lastWarnings    *mysql.Result
+	keepWarnings    bool
 	broken      bool         // backend connection lost: close the client too
 	busy        atomic.Bool  // a command is being handled
 	lastActive  atomic.Int64 // unix nanos of the last command
@@ -181,6 +189,7 @@ func (s *Session) refreshSQLMode() error {
 		return err
 	}
 	modeStr, _ := r.GetString(0, 0)
+	s.sqlMode = modeStr
 	wt, _ := r.GetInt(0, 1)
 	s.waitTimeout.Store(wt)
 	var mode pmysql.SQLMode
@@ -381,7 +390,14 @@ func (s *Session) handle(sql string, args []any, binary bool) (r *mysql.Result, 
 			s.updateStatus()
 		}
 	}()
+	s.pendingWarnings, s.keepWarnings = nil, false
 	r, err = s.handle0(sql, args, binary)
+	if !s.keepWarnings {
+		s.lastWarnings = s.pendingWarnings
+		if err != nil {
+			s.lastWarnings = nil
+		}
+	}
 	if err != nil {
 		err = unwrapMyError(err)
 		var me *mysql.MyError
@@ -466,6 +482,13 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 	case *ast.ExplainStmt:
 		switch n.Stmt.(type) {
 		case *ast.SelectStmt, *ast.SetOprStmt, *ast.ShowStmt:
+			// Restoring an ExplainStmt adds TiDB's FORMAT = 'row', which MySQL
+			// rejects: keep the client's EXPLAIN prefix, rewrite the rest.
+			if s.touchesManaged(x, st) {
+				if r, ok, err := s.explainVariant(sql, args, binary); ok {
+					return r, err
+				}
+			}
 			return s.generic(x, st, sql, args, binary)
 		}
 		if s.touchesManaged(x, st) {
@@ -511,6 +534,13 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 		}
 		return r, err
 	case *ast.ShowStmt:
+		if n.Tp == ast.ShowWarnings && s.lastWarnings != nil {
+			s.keepWarnings = true
+			if n.CountWarningsOrErrors {
+				return s.simple([]string{"@@session.warning_count"}, [][]any{{int64(s.lastWarnings.RowNumber())}})
+			}
+			return s.lastWarnings, nil
+		}
 		return s.passthrough(sql, args, binary)
 	}
 	switch n := st.(type) {
@@ -533,6 +563,7 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 				}
 			}
 			r, err := s.generic(x, st, sql, args, false)
+			s.captureWarnings(r)
 			if err == nil && s.p.cfg.AutoManage && n.TemporaryKeyword == ast.TemporaryNone {
 				if merr := s.p.cat.ManageTable(s.be, n.Table.Name.O); merr != nil {
 					s.logf("auto-manage %s: not branched: %v", n.Table.Name.O, merr)
@@ -577,7 +608,7 @@ func (s *Session) doTruncate(x *rewrite.Ctx, t *catalog.Table) (*mysql.Result, e
 		}
 	}
 	if _, err := s.updateLike(x, t, t.Name, nil, nil, nil, "", fmt.Sprintf("%s.%s = 1",
-		catalog.QuoteIdent(t.Name), catalog.QuoteIdent(catalog.ColDeleted))); err != nil {
+		catalog.QuoteIdent(t.Name), catalog.QuoteIdent(catalog.ColDeleted)), nil); err != nil {
 		return nil, err
 	}
 	return &mysql.Result{}, nil
@@ -608,6 +639,7 @@ func (s *Session) autoManage(x *rewrite.Ctx, st ast.StmtNode, sql string, args [
 		if err != nil {
 			return nil, err, true
 		}
+		s.captureWarnings(r)
 		if err := s.p.cat.ManageTable(s.be, n.Table.Name.O); err != nil {
 			s.logf("auto-manage %s: not branched: %v", n.Table.Name.O, err)
 		}
@@ -659,6 +691,7 @@ func (s *Session) explainVariant(sql string, args []any, binary bool) (*mysql.Re
 	default:
 		return nil, true, rewrite.Unsupported("EXPLAIN of data-modifying statements on branched tables")
 	}
+	rewrite.PreserveFieldNames(inner)
 	if _, err := x.Rewrite(inner); err != nil {
 		return nil, true, err
 	}
@@ -727,8 +760,59 @@ func (s *Session) exec(sql string, binary bool) (*mysql.Result, error) {
 	return st.Execute()
 }
 
+// captureWarnings records the warnings of the user's statement before the
+// proxy runs statements of its own.
+func (s *Session) captureWarnings(r *mysql.Result) {
+	if r == nil || r.Warnings == 0 {
+		return
+	}
+	if w, err := s.be.Execute("SHOW WARNINGS"); err == nil {
+		s.pendingWarnings = w
+	}
+}
+
+// execMain runs the statement whose outcome the client sees.
+func (s *Session) execMain(sql string, binary bool) (*mysql.Result, error) {
+	r, err := s.exec(sql, binary)
+	if err == nil {
+		s.captureWarnings(r)
+	}
+	return r, err
+}
+
+// isGroupByStrictness: MySQL errors that ONLY_FULL_GROUP_BY raises.
+func isGroupByStrictness(err error) bool {
+	var me *mysql.MyError
+	if errors.As(unwrapMyError(err), &me) {
+		return me.Code == 1055 || me.Code == 1140 || me.Code == 3065
+	}
+	return false
+}
+
+// execRelaxedGroupBy re-runs a rewritten query without ONLY_FULL_GROUP_BY.
+// MySQL accepts columns functionally dependent on a GROUP BY primary key, but
+// in the physical table the key includes branch_id and revision, so after
+// rewriting it can no longer see that dependency.
+func (s *Session) execRelaxedGroupBy(sql string, binary bool) (*mysql.Result, error) {
+	var kept []string
+	for _, m := range strings.Split(s.sqlMode, ",") {
+		if m != "" && m != "ONLY_FULL_GROUP_BY" {
+			kept = append(kept, m)
+		}
+	}
+	if _, err := s.be.Execute("SET SESSION sql_mode = " + catalog.QuoteString(strings.Join(kept, ","), s.noBackslash)); err != nil {
+		return nil, err
+	}
+	r, err := s.exec(sql, binary)
+	if _, rerr := s.be.Execute("SET SESSION sql_mode = " + catalog.QuoteString(s.sqlMode, s.noBackslash)); rerr != nil && err == nil {
+		err = rerr
+	}
+	return r, err
+}
+
 // generic rewrites read positions and runs the statement.
 func (s *Session) generic(x *rewrite.Ctx, st ast.StmtNode, sql string, args []any, binary bool) (*mysql.Result, error) {
+	rewrite.PreserveFieldNames(st)
 	res, err := x.Rewrite(st)
 	if err != nil {
 		return nil, err
@@ -741,6 +825,9 @@ func (s *Session) generic(x *rewrite.Ctx, st ast.StmtNode, sql string, args []an
 		return nil, err
 	}
 	r, err := s.exec(out, binary)
+	if err != nil && isGroupByStrictness(err) && strings.Contains(s.sqlMode, "ONLY_FULL_GROUP_BY") {
+		r, err = s.execRelaxedGroupBy(out, binary)
+	}
 	if err == nil {
 		s.fixMetadata(r, res)
 	}

@@ -26,3 +26,12 @@ Found by running the go-sql-driver/mysql test suite through BranchMySQL
 Trimmed for vendoring: upstream tests (`*_test.go`), `test_util/`, `docker/`
 (which contained test TLS keys), `examples/`, `cmd/` and images were removed;
 nothing BranchMySQL builds depends on them.
+5. `server/resp.go` (`writeOK`): send the OK packet's info string to clients
+   without `CLIENT_SESSION_TRACK` (it was only written inside the
+   session-tracking suffix), e.g. "Records: 5  Duplicates: 2  Warnings: 0"
+   (found by MySQL's `insert_update.test`).
+6. `client/resp.go` (`handleOKPacket`): read the info string when
+   `CLIENT_SESSION_TRACK` is not negotiated (the client library never requests
+   it, so the info of every backend OK packet was dropped before it could be
+   forwarded; patch 5 alone was not enough). MySQL sends it length-prefixed
+   even then, contrary to the protocol documentation (`string<EOF>`).

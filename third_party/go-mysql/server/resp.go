@@ -30,6 +30,11 @@ func (c *Conn) writeOK(r *mysql.Result) error {
 
 	if c.capability&mysql.CLIENT_SESSION_TRACK > 0 {
 		data = mysql.AppendOKSessionTrackSuffix(data, r)
+	} else if r.StatusMessage != "" {
+		// BranchMySQL patch: the human-readable info ("Records: 3
+		// Duplicates: 0 Warnings: 0", "Rows matched: ..."), length-prefixed
+		// as MySQL itself writes it.
+		data = append(data, mysql.PutLengthEncodedString([]byte(r.StatusMessage))...)
 	}
 
 	return c.WritePacket(data)

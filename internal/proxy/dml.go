@@ -235,7 +235,7 @@ func (s *Session) nativeOnOwnRows(x *rewrite.Ctx, t *catalog.Table, alias, ignor
 	if err != nil {
 		return nil, err
 	}
-	return s.exec(out, false)
+	return s.execMain(out, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -369,7 +369,17 @@ func (s *Session) doUpdate(x *rewrite.Ctx, n *ast.UpdateStmt, sql string, args [
 	if n.IgnoreErr {
 		ignore = "IGNORE "
 	}
-	return s.updateLike(x, t, alias, n.Where, n.Order, n.Limit, ignore, strings.Join(sets, ", "))
+	assigned := map[string]bool{}
+	for _, a := range n.List {
+		assigned[strings.ToLower(a.Column.Name.O)] = true
+	}
+	var touched []*catalog.UniqueKey
+	for _, u := range t.Uniques {
+		if u.TouchedBy(assigned) {
+			touched = append(touched, u)
+		}
+	}
+	return s.updateLike(x, t, alias, n.Where, n.Order, n.Limit, ignore, strings.Join(sets, ", "), touched)
 }
 
 func (s *Session) doDelete(x *rewrite.Ctx, n *ast.DeleteStmt, sql string, args []any) (*mysql.Result, error) {
@@ -393,10 +403,10 @@ func (s *Session) doDelete(x *rewrite.Ctx, n *ast.DeleteStmt, sql string, args [
 		ignore = "IGNORE "
 	}
 	// A delete is an update that writes a tombstone.
-	return s.updateLike(x, t, alias, n.Where, n.Order, n.Limit, ignore, fmt.Sprintf("%s.%s = 1", q(alias), q(catalog.ColDeleted)))
+	return s.updateLike(x, t, alias, n.Where, n.Order, n.Limit, ignore, fmt.Sprintf("%s.%s = 1", q(alias), q(catalog.ColDeleted)), nil)
 }
 
-func (s *Session) updateLike(x *rewrite.Ctx, t *catalog.Table, alias string, whereN ast.ExprNode, orderN *ast.OrderByClause, limitN *ast.Limit, ignore, set string) (*mysql.Result, error) {
+func (s *Session) updateLike(x *rewrite.Ctx, t *catalog.Table, alias string, whereN ast.ExprNode, orderN *ast.OrderByClause, limitN *ast.Limit, ignore, set string, uniques []*catalog.UniqueKey) (*mysql.Result, error) {
 	where, err := restoreOpt(x, " WHERE ", whereN)
 	if err != nil {
 		return nil, err
@@ -436,7 +446,12 @@ func (s *Session) updateLike(x *rewrite.Ctx, t *catalog.Table, alias string, whe
 		}
 		// 4. apply the statement natively to our own rows; WHERE is
 		//    re-evaluated, like InnoDB's semi-consistent read.
-		return s.nativeOnOwnRows(x, t, alias, ignore, set, keys, whereAnd, order, limit)
+		r, err := s.nativeOnOwnRows(x, t, alias, ignore, set, keys, whereAnd, order, limit)
+		if err != nil {
+			return nil, err
+		}
+		// 5. logical UNIQUE keys the statement may have changed.
+		return r, s.checkUniques(x, t, uniques, ignore != "")
 	})
 }
 
@@ -560,7 +575,12 @@ func (s *Session) doInsert(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table) 
 		}
 		cols = append(cols, c.Name.O)
 	}
-	if len(cols) == 0 {
+	// INSERT INTO t () VALUES (), ...: no columns, every column defaulted.
+	allDefaults := len(n.Columns) == 0 && len(n.Lists) > 0 && n.Select == nil
+	for _, row := range n.Lists {
+		allDefaults = allDefaults && len(row) == 0
+	}
+	if len(cols) == 0 && !allDefaults {
 		cols = append(cols, t.Columns...)
 	}
 	pkIdx := make([]int, len(t.PK))
@@ -600,7 +620,11 @@ func (s *Session) doInsert(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table) 
 				ignore, q(t.Name), strings.Join(qc, ", "), q(catalog.ColBranch), q(catalog.ColRevision), q(catalog.ColDeleted),
 				s.branch.ID, s.txTemp, src)
 			s.txWrites[t.Name] = t
-			return s.exec(sql, false)
+			r, err := s.execMain(sql, false)
+			if err != nil {
+				return nil, err
+			}
+			return r, s.checkUniques(x, t, t.Uniques, n.IgnoreErr)
 		})
 	}
 
@@ -612,17 +636,25 @@ func (s *Session) doInsert(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table) 
 		k := key{}
 		for i, p := range t.PK {
 			idx := pkIdx[i]
-			if idx < 0 {
-				if strings.EqualFold(p, t.AutoInc) {
-					k = nil
-					break
-				}
-				return nil, rewrite.Unsupported(fmt.Sprintf("omitting primary key column '%s' in INSERT into a branched table", p))
+			var e ast.ExprNode
+			if idx >= 0 {
+				e = row[idx]
 			}
-			e := row[idx]
-			if strings.EqualFold(p, t.AutoInc) && isAutoValue(e) {
+			if strings.EqualFold(p, t.AutoInc) && (e == nil || isAutoValue(e)) {
 				k = nil
 				break
+			}
+			if _, isDefault := e.(*ast.DefaultExpr); e == nil || isDefault {
+				// The column's literal default is the key MySQL will store.
+				if i >= len(t.PKDefault) || t.PKDefault[i] == nil {
+					return nil, rewrite.Unsupported(fmt.Sprintf("omitting primary key column '%s' (no literal default) in INSERT into a branched table", p))
+				}
+				cs, err := canonicalKey(*t.PKDefault[i], t.PKKind[i])
+				if err != nil {
+					return nil, rewrite.Unsupported(fmt.Sprintf("primary key default %q for column '%s'", *t.PKDefault[i], p))
+				}
+				k = append(k, cs)
+				continue
 			}
 			v, ok := rewrite.ConstValue(e)
 			if !ok {
@@ -696,7 +728,7 @@ func (s *Session) doInsert(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table) 
 		if len(lists) == 0 {
 			return &mysql.Result{}, nil
 		}
-		if len(n.Columns) == 0 {
+		if len(n.Columns) == 0 && !allDefaults {
 			for _, c := range t.Columns {
 				n.Columns = append(n.Columns, &ast.ColumnName{Name: ast.NewCIStr(c)})
 			}
@@ -712,6 +744,90 @@ func (s *Session) doInsert(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table) 
 			return nil, err
 		}
 		s.txWrites[t.Name] = t
-		return s.exec(out, false)
+		r, err := s.execMain(out, false)
+		if err != nil {
+			return nil, err
+		}
+		return r, s.checkUniques(x, t, t.Uniques, n.IgnoreErr)
 	})
+}
+
+// checkUniques enforces logical UNIQUE keys after the statement has written
+// its rows (uncommitted, revision = txTemp). For each key: lock the values
+// the transaction now holds (collation-aware, in this branch), then look for a
+// visible row of a different logical key with the same value. Rows with a
+// NULL in the key never conflict, as in MySQL. Checking after the write lets
+// MySQL apply the column's type and collation to the stored values; the
+// statement is rolled back by the caller's savepoint on a conflict.
+//
+// Unlike InnoDB, which checks row by row, the check runs once per statement,
+// so an UPDATE that swaps two values in one statement succeeds.
+func (s *Session) checkUniques(x *rewrite.Ctx, t *catalog.Table, uniques []*catalog.UniqueKey, ignore bool) error {
+	const o = "`_bm_o`"
+	own := fmt.Sprintf("%s.%s = %d AND %s.%s = %d AND %s.%s = 0", o, q(catalog.ColBranch), s.branch.ID,
+		o, q(catalog.ColRevision), s.txTemp, o, q(catalog.ColDeleted))
+	for _, u := range uniques {
+		var notNull, canon, same, show []string
+		for i, c := range u.Cols {
+			notNull = append(notNull, fmt.Sprintf("%s.%s IS NOT NULL", o, q(c)))
+			canon = append(canon, fmt.Sprintf(u.Canon[i], o+"."+q(c)))
+			same = append(same, fmt.Sprintf("`_bm_v`.%s = %s.%s", q(c), o, q(c)))
+			show = append(show, fmt.Sprintf("%s.%s", o, q(c)))
+		}
+		where := own + " AND " + strings.Join(notNull, " AND ")
+
+		// 1. lock the values in this branch
+		r, err := s.exec(fmt.Sprintf("SELECT DISTINCT %s FROM %s AS %s WHERE %s", strings.Join(canon, ", "), q(t.Name), o, where), false)
+		if err != nil {
+			return err
+		}
+		var keys []key
+		for i := 0; i < r.RowNumber(); i++ {
+			k := key{"\x00unique", u.Name}
+			for j := range u.Cols {
+				v, _ := r.GetString(i, j)
+				k = append(k, v)
+			}
+			keys = append(keys, k)
+		}
+		if len(keys) == 0 {
+			continue
+		}
+		if err := s.lockKeys(t, keys); err != nil {
+			return err
+		}
+
+		// 2. another visible row with the same value?
+		var differentPK []string
+		for _, p := range t.PK {
+			differentPK = append(differentPK, fmt.Sprintf("`_bm_v`.%s = %s.%s", q(p), o, q(p)))
+		}
+		sql := fmt.Sprintf("SELECT CONCAT_WS('-', %s) FROM %s AS %s WHERE %s AND EXISTS (SELECT 1 FROM %s AS `_bm_v` WHERE %s AND NOT (%s)) LIMIT 1",
+			strings.Join(show, ", "), q(t.Name), o, where, q(t.Name), strings.Join(same, " AND "), strings.Join(differentPK, " AND "))
+		st, err := x.ParseOne(sql)
+		if err != nil {
+			return fmt.Errorf("internal: %w (%s)", err, sql)
+		}
+		outer, _ := tableSourceOf(st.(*ast.SelectStmt).From)
+		if _, err := x.Rewrite(st, outer); err != nil {
+			return err
+		}
+		out, err := x.Restore(st)
+		if err != nil {
+			return err
+		}
+		r, err = s.exec(out, false)
+		if err != nil {
+			return err
+		}
+		if r.RowNumber() > 0 {
+			if ignore {
+				return rewrite.Unsupported("INSERT IGNORE / UPDATE IGNORE that would violate a logical UNIQUE key")
+			}
+			v, _ := r.GetString(0, 0)
+			return &mysql.MyError{Code: mysql.ER_DUP_ENTRY, State: "23000",
+				Message: fmt.Sprintf("Duplicate entry '%s' for key '%s.%s'", v, t.Name, u.Name)}
+		}
+	}
+	return nil
 }

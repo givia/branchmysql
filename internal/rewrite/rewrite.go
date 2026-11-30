@@ -393,3 +393,33 @@ func (b *binder) Leave(n ast.Node) (ast.Node, bool) {
 	}
 	return n, true
 }
+
+// PreserveFieldNames gives every unaliased expression in a select list an
+// alias equal to its original text. MySQL names such result columns after the
+// text as written; after rewriting, the restored text would differ (quoting,
+// keyword case) and so would the column names clients see. Plain column
+// references keep their natural name. Call before Rewrite, so only the
+// application's own SELECTs are affected.
+func PreserveFieldNames(n ast.Node) {
+	n.Accept(&fieldNamer{})
+}
+
+type fieldNamer struct{}
+
+func (f *fieldNamer) Enter(n ast.Node) (ast.Node, bool) {
+	if fl, ok := n.(*ast.FieldList); ok {
+		for _, field := range fl.Fields {
+			if field.WildCard != nil || field.AsName.O != "" || field.Expr == nil {
+				continue
+			}
+			if _, isCol := field.Expr.(*ast.ColumnNameExpr); isCol {
+				continue
+			}
+			if txt := strings.TrimSpace(field.Text()); txt != "" {
+				field.AsName = ast.NewCIStr(txt)
+			}
+		}
+	}
+	return n, false
+}
+func (f *fieldNamer) Leave(n ast.Node) (ast.Node, bool) { return n, true }

@@ -525,6 +525,18 @@ func TestUnsupportedIsExplicit(t *testing.T) {
 			t.Fatalf("%s: %q", q, r)
 		}
 	}
+	// Primary keys from column defaults; INSERT () VALUES (); expression column names.
+	mustExec(t, e.backend, "CREATE TABLE dflt (a INT NOT NULL DEFAULT 7 PRIMARY KEY, b INT NOT NULL DEFAULT 1)")
+	mustExec(t, a, "BRANCH MANAGE dflt")
+	mustExec(t, a, "INSERT INTO dflt () VALUES ()")
+	_, err = a.ExecContext(ctx, "INSERT INTO dflt (b) VALUES (2)")
+	expectErr(t, err, 1062)
+	_, err = a.ExecContext(ctx, "INSERT INTO dflt (a, b) VALUES (DEFAULT, 3)") // DEFAULT is 7: taken
+	expectErr(t, err, 1062)
+	mustExec(t, a, "INSERT INTO dflt (a, b) VALUES (8, DEFAULT)")
+	expect(t, rows(t, a, "SELECT a, b FROM dflt ORDER BY a"), "7|1", "8|1")
+	expect(t, columns(t, a, "SELECT a+1, CONCAT( 'x' , b ), @v:=a, a FROM dflt"), "a+1", "CONCAT( 'x' , b )", "@v:=a", "a")
+	expect(t, columns(t, a, "SELECT * FROM (SELECT a*2, b FROM dflt) d"), "a*2", "b")
 	// TRUNCATE empties the table in the session's branch only.
 	mustExec(t, a, "BRANCH CREATE T")
 	tr := e.conn(t, "T")
@@ -534,9 +546,28 @@ func TestUnsupportedIsExplicit(t *testing.T) {
 	mustExec(t, tr, "INSERT INTO orders VALUES (10, 1, 1)") // keys are free again
 	expect(t, rows(t, tr, "SELECT id, amount FROM orders"), "10|1")
 	// Managing tables the PoC cannot keep correct is refused.
-	mustExec(t, e.backend, "CREATE TABLE uniq (id INT PRIMARY KEY, email VARCHAR(50), UNIQUE KEY (email))")
+	mustExec(t, e.backend, "CREATE TABLE uniq (id INT PRIMARY KEY, email VARCHAR(50), UNIQUE KEY (email(10)))")
 	_, err = a.ExecContext(ctx, "BRANCH MANAGE uniq")
 	expectErr(t, err, 1235)
+
+	// GROUP BY on a primary key: MySQL accepts columns that depend on it.
+	expect(t, rows(t, a, "SELECT c.id, c.name, COUNT(o.id) FROM customer c LEFT JOIN orders o ON o.customer_id = c.id WHERE c.id <= 2 GROUP BY c.id ORDER BY c.id"),
+		"1|Alice|2", "2|Bob|0")
+	// ...but a genuinely ambiguous query on unmanaged tables is still rejected by MySQL.
+	_, err = a.ExecContext(ctx, "SELECT msg, COUNT(*) FROM audit_log GROUP BY id DIV 2")
+	expectErr(t, err, 1055)
+
+	// SHOW WARNINGS describes the user's statement, not the proxy's COMMIT.
+	mustExec(t, a, "SET SESSION sql_mode = ''")
+	r, err := a.ExecContext(ctx, "INSERT INTO customer (id, name, city) VALUES (300, REPEAT('n', 120), 'x')")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r
+	expect(t, rows(t, a, "SHOW WARNINGS"), "Warning|1265|Data truncated for column 'name' at row 1")
+	expect(t, rows(t, a, "SHOW COUNT(*) WARNINGS"), "1")
+	expect(t, rows(t, a, "SHOW WARNINGS"), "Warning|1265|Data truncated for column 'name' at row 1")
+	mustExec(t, a, "SET SESSION sql_mode = DEFAULT")
 }
 
 func TestPreparedStatements(t *testing.T) {
@@ -629,4 +660,107 @@ func TestMultiStatements(t *testing.T) {
 	mustExec(t, db, "BEGIN; UPDATE customer SET city = 'tx' WHERE id = 5; COMMIT")
 	expect(t, rows(t, adm, "SELECT city FROM customer WHERE id = 5"), "Amsterdam")
 	expect(t, rows(t, db, "SELECT city FROM customer WHERE id = 5"), "tx")
+}
+
+func TestLogicalUnique(t *testing.T) {
+	e := newEnv(t, "bm_unique", defaultOpts(), []string{
+		`CREATE TABLE account (
+			id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+			email VARCHAR(50) NOT NULL,
+			tenant INT NOT NULL,
+			code VARCHAR(10) NOT NULL,
+			nick VARCHAR(20) NULL,
+			UNIQUE KEY email_uq (email),
+			UNIQUE KEY tenant_code (tenant, code),
+			UNIQUE KEY nick_uq (nick)
+		)`,
+		`INSERT INTO account VALUES (1, 'ann@x.com', 1, 'A', NULL), (2, 'bob@x.com', 1, 'B', NULL)`,
+	}, "account")
+	ctx := context.Background()
+	integ := e.conn(t, "")
+	mustExec(t, integ, "BRANCH CREATE A")
+	mustExec(t, integ, "BRANCH CREATE B")
+	a, b := e.conn(t, "A"), e.conn(t, "B")
+
+	dup := func(c execer, q, key string) {
+		t.Helper()
+		_, err := c.ExecContext(ctx, q)
+		expectErr(t, err, 1062)
+		if !strings.Contains(err.Error(), "for key 'account."+key+"'") {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	// Inherited values count, under the column's collation (case-insensitive).
+	dup(a, "INSERT INTO account (email, tenant, code) VALUES ('ANN@x.com', 2, 'Z')", "email_uq")
+	dup(a, "UPDATE account SET email = 'bob@x.com' WHERE id = 1", "email_uq")
+	dup(a, "INSERT INTO account (email, tenant, code) VALUES ('new@x.com', 1, 'a')", "tenant_code")
+	mustExec(t, a, "INSERT INTO account (email, tenant, code) VALUES ('new@x.com', 2, 'A')") // composite differs
+	// A failed statement left nothing behind.
+	expect(t, rows(t, a, "SELECT COUNT(*) FROM account"), "3")
+
+	// Deleting in a branch frees the value there only.
+	mustExec(t, a, "DELETE FROM account WHERE id = 1")
+	mustExec(t, a, "INSERT INTO account (email, tenant, code) VALUES ('ann@x.com', 1, 'A')")
+	dup(integ, "INSERT INTO account (email, tenant, code) VALUES ('ann@x.com', 9, 'Q')", "email_uq")
+
+	// Siblings are independent; a parent's later value doesn't reach the child.
+	mustExec(t, b, "INSERT INTO account (email, tenant, code) VALUES ('new@x.com', 2, 'A')")
+	mustExec(t, integ, "INSERT INTO account (email, tenant, code) VALUES ('later@x.com', 5, 'L')")
+	mustExec(t, a, "INSERT INTO account (email, tenant, code) VALUES ('later@x.com', 5, 'L')")
+
+	// NULLs never conflict; equal non-NULL values do.
+	mustExec(t, a, "UPDATE account SET nick = NULL")
+	mustExec(t, a, "UPDATE account SET nick = 'z' WHERE email = 'bob@x.com'")
+	dup(a, "UPDATE account SET nick = 'Z' WHERE email = 'new@x.com'", "nick_uq")
+
+	// Updates that don't touch a unique column are not checked (and succeed).
+	mustExec(t, a, "UPDATE account SET code = code WHERE id = 2")
+
+	// Within one statement the check runs at the end: a swap succeeds.
+	mustExec(t, a, "UPDATE account SET email = CASE email WHEN 'bob@x.com' THEN 'new@x.com' ELSE 'bob@x.com' END WHERE email IN ('bob@x.com', 'new@x.com')")
+	expect(t, rows(t, a, "SELECT email FROM account WHERE id = 2"), "new@x.com")
+	expect(t, rows(t, a, "SELECT email, COUNT(*) FROM account WHERE email IN ('bob@x.com', 'new@x.com') GROUP BY email ORDER BY email"), "bob@x.com|1", "new@x.com|1")
+
+	// Inside a transaction: earlier statements survive a later conflict.
+	mustExec(t, a, "BEGIN")
+	mustExec(t, a, "INSERT INTO account (email, tenant, code) VALUES ('tx1@x.com', 7, 'T1')")
+	dup(a, "INSERT INTO account (email, tenant, code) VALUES ('tx1@x.com', 7, 'T2')", "email_uq")
+	mustExec(t, a, "COMMIT")
+	expect(t, rows(t, a, "SELECT COUNT(*) FROM account WHERE tenant = 7"), "1")
+
+	// INSERT IGNORE that would violate a unique key is refused explicitly.
+	_, err := a.ExecContext(ctx, "INSERT IGNORE INTO account (email, tenant, code) VALUES ('tx1@x.com', 8, 'I')")
+	expectErr(t, err, 1235)
+
+	// Concurrent inserts of the same value in one branch: exactly one wins.
+	var ok, dups int
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for w := 0; w < 6; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			db := e.open(t, "B")
+			defer db.Close()
+			_, err := db.Exec(fmt.Sprintf("INSERT INTO account (email, tenant, code) VALUES ('race@x.com', 100, 'R%d')", w))
+			mu.Lock()
+			defer mu.Unlock()
+			if err == nil {
+				ok++
+			} else if strings.Contains(err.Error(), "1062") {
+				dups++
+			} else {
+				t.Error(err)
+			}
+		}(w)
+	}
+	wg.Wait()
+	if ok != 1 || dups != 5 {
+		t.Fatalf("concurrent unique inserts: %d ok, %d duplicate", ok, dups)
+	}
+	// The physical table holds several rows with the same email (versions and
+	// branches) without a physical UNIQUE index.
+	if n := scalar(t, e.backend, "SELECT COUNT(*) FROM account WHERE email = 'ann@x.com'"); n == "1" {
+		t.Fatalf("expected several physical rows for ann@x.com")
+	}
 }
