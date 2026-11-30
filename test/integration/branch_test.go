@@ -2,8 +2,14 @@ package integration
 
 import (
 	"context"
+	"net"
+
 	"database/sql"
 	"fmt"
+	gmclient "github.com/go-mysql-org/go-mysql/client"
+	gmmysql "github.com/go-mysql-org/go-mysql/mysql"
+
+	"github.com/givia/branchmysql/internal/proxy"
 	"strings"
 	"sync"
 	"testing"
@@ -108,7 +114,7 @@ func TestBranchSemantics(t *testing.T) {
 		// Nested branch and parent snapshot isolation.
 		mustExec(t, integ, "BRANCH CREATE C FROM A")
 		c := e.conn(t, "C")
-		mustExec(t, a, "UPDATE customer SET city = 'Leiden' WHERE id = 3")   // after C forked
+		mustExec(t, a, "UPDATE customer SET city = 'Leiden' WHERE id = 3")    // after C forked
 		mustExec(t, integ, "UPDATE customer SET city = 'Gouda' WHERE id = 4") // after A forked
 		expect(t, rows(t, c, "SELECT id, city FROM customer ORDER BY id"),
 			"1|Rotterdam", "3|Utrecht", "4|Delft", "5|Amsterdam", fmt.Sprintf("%d|Amsterdam", newID))
@@ -472,7 +478,6 @@ func TestUnsupportedIsExplicit(t *testing.T) {
 	a := e.conn(t, "")
 	ctx := context.Background()
 	for _, q := range []string{
-		"UPDATE customer SET id = 99 WHERE id = 1",
 		"SELECT * FROM customer c JOIN orders o ON o.customer_id = c.id FOR UPDATE",
 		"SELECT * FROM customer WHERE id = 1 FOR UPDATE NOWAIT",
 		"SET SESSION transaction_isolation = 'SERIALIZABLE'",
@@ -1443,4 +1448,145 @@ func TestSQLPreparedAndCreateVariants(t *testing.T) {
 	mustExec(t, a, "COMMIT")
 	mustExec(t, a, "SET autocommit = 1")
 	expect(t, rows(t, a, "SELECT name FROM customer WHERE id = 3"), "AC0")
+}
+
+func TestPrepareMetadata(t *testing.T) {
+	e := newEnv(t, "bm_prepmeta", defaultOpts(), shopSchema, "customer", "orders")
+	c, err := gmclient.Connect(e.addr, "app", "secret", e.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	st, err := c.Prepare("SELECT c.id, c.name, COUNT(o.id) AS n FROM customer c LEFT JOIN orders o ON o.customer_id = c.id WHERE c.city = ? GROUP BY c.id, c.name")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if st.ParamNum() != 1 || st.ColumnNum() != 3 {
+		t.Fatalf("params %d, columns %d", st.ParamNum(), st.ColumnNum())
+	}
+	var names []string
+	for _, raw := range st.RawColumnFields {
+		f := &gmmysql.Field{}
+		if err := f.Parse(raw); err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, string(f.Name)+"/"+string(f.OrgTable))
+	}
+	expect(t, names, "id/customer", "name/customer", "n/")
+	r, err := st.Execute("Amsterdam")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.RowNumber() != 3 {
+		t.Fatalf("rows %d", r.RowNumber())
+	}
+}
+
+func TestCatalogSyncAndLockPurge(t *testing.T) {
+	e := newEnv(t, "bm_sync", defaultOpts(), shopSchema, "customer")
+	cfg := backendDSN(t)
+	// A second proxy process on the same database.
+	p2, err := proxy.New(proxy.Config{BackendAddr: cfg.Addr, BackendUser: cfg.User, BackendPassword: cfg.Passwd,
+		BackendDB: e.db, Users: map[string]string{"app": "secret"}, LockPurgeInterval: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go p2.Serve(ln)
+	e2 := &env{db: e.db, addr: ln.Addr().String(), backend: e.backend}
+	c1, c2 := e.conn(t, ""), e2.conn(t, "")
+
+	// DDL through proxy 1 reaches proxy 2 within a couple of seconds.
+	mustExec(t, c1, "BRANCH MANAGE orders")
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if cols := columns(t, c2, "SELECT * FROM orders"); len(cols) == 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("proxy 2 did not pick up the catalog change")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	// Idle lock records are purged; a held one keeps working.
+	mustExec(t, c2, "UPDATE customer SET city = 'x' WHERE id IN (1, 2, 3)")
+	mustExec(t, c2, "BEGIN")
+	mustExec(t, c2, "UPDATE customer SET city = 'y' WHERE id = 4")
+	deadline = time.Now().Add(10 * time.Second)
+	for scalar(t, e.backend, "SELECT COUNT(*) FROM _bm_locks") != "0" {
+		if time.Now().After(deadline) {
+			t.Fatal("idle lock records were not purged")
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	c3 := e2.conn(t, "")
+	done := make(chan error, 1)
+	go func() {
+		_, err := c3.ExecContext(context.Background(), "UPDATE customer SET city = 'z' WHERE id = 4")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("writer of a held key did not wait after the purge: %v", err)
+	case <-time.After(1500 * time.Millisecond): // a purge ran meanwhile
+	}
+	mustExec(t, c2, "COMMIT")
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	expect(t, rows(t, c1, "SELECT city FROM customer WHERE id = 4"), "z")
+}
+
+func TestPrimaryKeyUpdates(t *testing.T) {
+	e := newEnv(t, "bm_pkupd", defaultOpts(), append(append([]string{}, shopSchema...),
+		`CREATE TABLE parent (id INT PRIMARY KEY, name VARCHAR(20))`,
+		`CREATE TABLE child (id INT PRIMARY KEY, parent_id INT, CONSTRAINT fk_p FOREIGN KEY (parent_id) REFERENCES parent (id))`,
+		`INSERT INTO parent VALUES (1, 'p1'), (2, 'p2')`,
+		`INSERT INTO child VALUES (10, 1)`,
+	), "customer", "orders")
+	ctx := context.Background()
+	integ := e.conn(t, "")
+	mustExec(t, integ, "BRANCH MANAGE parent child")
+	mustExec(t, integ, "BRANCH CREATE A")
+	a := e.conn(t, "A")
+	affected := func(q string, want int64) {
+		t.Helper()
+		r := mustExec(t, a, q)
+		if n, _ := r.RowsAffected(); n != want {
+			t.Fatalf("%s: affected %d, want %d", q, n, want)
+		}
+	}
+
+	affected("UPDATE customer SET id = 100 WHERE id = 1", 1)
+	expect(t, rows(t, a, "SELECT id, name FROM customer WHERE id IN (1, 100)"), "100|Alice")
+	expect(t, rows(t, integ, "SELECT id, name FROM customer WHERE id IN (1, 100)"), "1|Alice")
+	// Swapping keys in one statement.
+	affected("UPDATE customer SET id = CASE id WHEN 2 THEN 3 ELSE 2 END WHERE id IN (2, 3)", 2)
+	expect(t, rows(t, a, "SELECT id, name FROM customer WHERE id IN (2, 3) ORDER BY id"), "2|Carol", "3|Bob")
+	// Moving onto an existing key.
+	_, err := a.ExecContext(ctx, "UPDATE customer SET id = 4 WHERE id = 5")
+	expectErr(t, err, 1062)
+	expect(t, rows(t, a, "SELECT name FROM customer WHERE id = 5"), "Eve")
+	// Left to right: later assignments see the new key.
+	mustExec(t, a, "UPDATE customer SET id = id + 1000, name = CONCAT(name, '#', id) WHERE id = 4")
+	expect(t, rows(t, a, "SELECT name FROM customer WHERE id = 1004"), "Dave#1004")
+	// Bulk renumbering.
+	affected("UPDATE customer SET id = id + 10", 5)
+	expect(t, rows(t, a, "SELECT id FROM customer ORDER BY id"), "12", "13", "15", "110", "1014")
+	expect(t, rows(t, integ, "SELECT id FROM customer ORDER BY id"), "1", "2", "3", "4", "5")
+
+	// A referenced key can't move (ON UPDATE RESTRICT); an unreferenced one can.
+	_, err = a.ExecContext(ctx, "UPDATE parent SET id = 9 WHERE id = 1")
+	expectErr(t, err, 1451)
+	mustExec(t, a, "UPDATE parent SET id = 9 WHERE id = 2")
+	expect(t, rows(t, a, "SELECT id FROM parent ORDER BY id"), "1", "9")
+	// The child side: moving a child onto a missing parent fails.
+	_, err = a.ExecContext(ctx, "UPDATE child SET id = 11, parent_id = 5 WHERE id = 10")
+	expectErr(t, err, 1452)
 }

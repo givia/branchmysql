@@ -25,11 +25,11 @@ const (
 
 // Ctx carries everything needed to rewrite statements for one session.
 type Ctx struct {
-	Cat       *catalog.Catalog
-	CurrentDB string
-	Chain     []catalog.Level
-	Opts      Options
-	Parser    *parser.Parser
+	Cat         *catalog.Catalog
+	CurrentDB   string
+	Chain       []catalog.Level
+	Opts        Options
+	Parser      *parser.Parser
 	NoBackslash bool
 
 	// MetaTable is the table behind MetaViewName (set for generated SQL).

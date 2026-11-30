@@ -61,11 +61,14 @@ func (s *Session) doPrepare(x *rewrite.Ctx, n *ast.PrepareStmt, sql string) (*my
 		return r, err
 	}
 	// Let MySQL check the statement as written (prepare-time errors such as
-	// duplicate columns); it is never executed there.
-	if _, err := s.be.Execute("PREPARE `_bm_check` FROM " + catalog.QuoteString(text, s.noBackslash)); err != nil {
-		return nil, err
+	// duplicate columns); it is never executed there. Not with logical views:
+	// MySQL would see their physical placeholders, which differ.
+	if !s.usesLogicalView(x, stmts[0]) {
+		if _, err := s.be.Execute("PREPARE `_bm_check` FROM " + catalog.QuoteString(text, s.noBackslash)); err != nil {
+			return nil, err
+		}
+		_, _ = s.be.Execute("DEALLOCATE PREPARE `_bm_check`")
 	}
-	_, _ = s.be.Execute("DEALLOCATE PREPARE `_bm_check`")
 	if prev := s.sqlPrep[name]; prev != nil && prev.native {
 		_, _ = s.be.Execute("DEALLOCATE PREPARE " + catalog.QuoteIdent(n.Name))
 	}
@@ -224,7 +227,15 @@ func (s *Session) doCreateWithFKs(x *rewrite.Ctx, n *ast.CreateTableStmt) (*mysq
 		if parent == nil {
 			return nil, rewrite.Unsupported("a table with foreign keys to both branched and unbranched tables")
 		}
-		fk := &catalog.ForeignKey{Name: c.Name, Parent: parent.Name, OnDelete: "RESTRICT"}
+		fk := &catalog.ForeignKey{Name: c.Name, Parent: parent.Name, OnDelete: "RESTRICT", OnUpdate: "RESTRICT"}
+		if c.Refer.OnUpdate != nil {
+			switch c.Refer.OnUpdate.ReferOpt {
+			case ast.ReferOptionCascade:
+				fk.OnUpdate = "CASCADE"
+			case ast.ReferOptionSetNull:
+				fk.OnUpdate = "SET NULL"
+			}
+		}
 		if fk.Name == "" {
 			fk.Name = fmt.Sprintf("%s_ibfk_%d", n.Table.Name.O, seq)
 		}
@@ -271,4 +282,13 @@ func (s *Session) doCreateWithFKs(x *rewrite.Ctx, n *ast.CreateTableStmt) (*mysq
 	}
 	t := s.p.cat.Table(name)
 	return r, s.p.cat.SetConstraints(s.be, name, t.Uniques, fks, t.IndexDefs)
+}
+
+func (s *Session) usesLogicalView(x *rewrite.Ctx, st ast.Node) bool {
+	for _, tn := range rewrite.TableNames(st) {
+		if x.LogicalView(tn) != nil {
+			return true
+		}
+	}
+	return false
 }

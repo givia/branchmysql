@@ -7,12 +7,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"math/big"
-	"time"
 	"fmt"
 	"log"
+	"math/big"
 	"net"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/go-mysql-org/go-mysql/client"
 	"github.com/go-mysql-org/go-mysql/mysql"
@@ -48,6 +49,9 @@ type Config struct {
 	TLSCert, TLSKey string
 	TLSOff          bool
 
+	// LockPurgeInterval: how often idle lock records are deleted (default 1m).
+	LockPurgeInterval time.Duration
+
 	// MetaDB is the schema for _bm_* metadata tables (default: BackendDB).
 	MetaDB string
 	// AutoManage (testing only): every table created through the proxy in
@@ -61,10 +65,12 @@ const BranchSeparator = "+"
 
 // Proxy is a running BranchMySQL instance.
 type Proxy struct {
-	cfg   Config
-	cat   *catalog.Catalog
-	srv   *server.Server
-	preds *predRegistry
+	cfg        Config
+	cat        *catalog.Catalog
+	srv        *server.Server
+	preds      *predRegistry
+	purgeEvery time.Duration
+	started    sync.Once
 }
 
 // New connects to the backend, bootstraps metadata and prepares the server.
@@ -109,7 +115,11 @@ func New(cfg Config) (*Proxy, error) {
 	if err := srv.SetCapability(mysql.CLIENT_FOUND_ROWS | mysql.CLIENT_MULTI_STATEMENTS); err != nil {
 		return nil, err
 	}
-	return &Proxy{cfg: cfg, cat: cat, srv: srv, preds: newPredRegistry()}, nil
+	purge := cfg.LockPurgeInterval
+	if purge <= 0 {
+		purge = time.Minute
+	}
+	return &Proxy{cfg: cfg, cat: cat, srv: srv, preds: newPredRegistry(), purgeEvery: purge}, nil
 }
 
 // Catalog exposes the metadata cache (used by tests and tools).
@@ -117,6 +127,7 @@ func (p *Proxy) Catalog() *catalog.Catalog { return p.cat }
 
 // Serve accepts client connections until the listener is closed.
 func (p *Proxy) Serve(ln net.Listener) error {
+	p.started.Do(func() { go p.maintain() })
 	for {
 		nc, err := ln.Accept()
 		if err != nil {

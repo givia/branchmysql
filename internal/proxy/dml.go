@@ -355,6 +355,11 @@ func (s *Session) doUpdate(x *rewrite.Ctx, n *ast.UpdateStmt, sql string, args [
 		return nil, rewrite.Unsupported("WITH ... UPDATE on branched tables")
 	}
 	alias := aliasOf(ts, tn)
+	for _, a := range n.List {
+		if t.PKIndex(a.Column.Name.O) >= 0 {
+			return s.doUpdateKeys(x, n, t, alias)
+		}
+	}
 	var sets []string
 	for _, a := range n.List {
 		c := a.Column
@@ -1295,6 +1300,13 @@ func (s *Session) checkParentFKs(x *rewrite.Ctx, t *catalog.Table) error {
 }
 
 func (s *Session) applyParentFKs(x *rewrite.Ctx, t *catalog.Table, depth int) error {
+	return s.applyParentFKsMode(x, t, depth, false)
+}
+
+// applyParentFKsMode: with keyUpdate the tombstones are primary keys moved by
+// an UPDATE, so the foreign keys' ON UPDATE rule applies (RESTRICT, MySQL's
+// default; other rules are refused).
+func (s *Session) applyParentFKsMode(x *rewrite.Ctx, t *catalog.Table, depth int, keyUpdate bool) error {
 	if !s.fkChecks {
 		return nil
 	}
@@ -1316,7 +1328,10 @@ func (s *Session) applyParentFKs(x *rewrite.Ctx, t *catalog.Table, depth int) er
 		for i, c := range ref.FK.Cols {
 			match = append(match, fmt.Sprintf("`_bm_c`.%s = %s.%s", q(c), o, q(ref.FK.ParentCols[i])))
 		}
-		if ref.FK.OnDelete == "RESTRICT" {
+		if keyUpdate && ref.FK.OnUpdate != "" && ref.FK.OnUpdate != "RESTRICT" {
+			return rewrite.Unsupported(fmt.Sprintf("changing a primary key referenced by foreign key %s with ON UPDATE %s", ref.FK.Name, ref.FK.OnUpdate))
+		}
+		if ref.FK.OnDelete == "RESTRICT" || keyUpdate {
 			_, bad, err := s.runCheck(x, fmt.Sprintf("SELECT 1 FROM %s WHERE %s AND EXISTS (SELECT 1 FROM %s AS `_bm_c` WHERE %s) LIMIT 1",
 				from, where, q(ref.Child.Name), strings.Join(match, " AND ")))
 			if err != nil {
@@ -1711,4 +1726,182 @@ func (s *Session) doDeleteMulti(x *rewrite.Ctx, n *ast.DeleteStmt) (*mysql.Resul
 		}
 		return r, s.finishTargets(x, targets)
 	})
+}
+
+// doUpdateKeys runs an UPDATE that assigns primary key columns. In a branch a
+// changed key is a moved row: compute every matching row's new values (one
+// SELECT over the visible rows, MySQL's left-to-right assignment order),
+// tombstone the old rows, then insert the new versions through the normal
+// INSERT path (duplicate keys, UNIQUE and child FK checks; swapping keys
+// works). Foreign keys referencing a moved key apply ON UPDATE RESTRICT.
+func (s *Session) doUpdateKeys(x *rewrite.Ctx, n *ast.UpdateStmt, t *catalog.Table, alias string) (*mysql.Result, error) {
+	if n.IgnoreErr {
+		return nil, rewrite.Unsupported("UPDATE IGNORE changing primary keys of branched tables")
+	}
+	exprs := map[string]string{} // column -> SQL of its new value
+	var order []string
+	for _, a := range n.List {
+		c := a.Column
+		if c.Table.O != "" && !strings.EqualFold(c.Table.O, alias) {
+			return nil, rewrite.Unsupported("UPDATE assigning columns of another table")
+		}
+		if catalog.IsMetaColumn(c.Name.O) || !t.HasColumn(c.Name.O) {
+			return nil, mysql.NewError(mysql.ER_BAD_FIELD_ERROR, fmt.Sprintf("Unknown column '%s' in 'field list'", c.Name.O))
+		}
+		// Earlier assignments are visible to later ones (MySQL single-table
+		// UPDATE semantics): substitute them.
+		a.Expr.Accept(&colSubst{alias: alias, exprs: exprs, x: x})
+		e, err := x.Restore(a.Expr)
+		if err != nil {
+			return nil, err
+		}
+		key := strings.ToLower(c.Name.O)
+		if _, seen := exprs[key]; !seen {
+			order = append(order, key)
+		}
+		exprs[key] = "(" + e + ")"
+	}
+	a := q(alias)
+	var sel, oldVals []string
+	for _, p := range t.PK {
+		sel = append(sel, a+"."+q(p))
+	}
+	for _, c := range t.Columns {
+		if e, ok := exprs[strings.ToLower(c)]; ok {
+			sel = append(sel, e)
+			oldVals = append(oldVals, a+"."+q(c))
+		} else {
+			sel = append(sel, a+"."+q(c))
+		}
+	}
+	sel = append(sel, oldVals...)
+	where, err := restoreOpt(x, " WHERE ", n.Where)
+	if err != nil {
+		return nil, err
+	}
+	ord, err := restoreOpt(x, " ", n.Order)
+	if err != nil {
+		return nil, err
+	}
+	lim, err := restoreOpt(x, " ", n.Limit)
+	if err != nil {
+		return nil, err
+	}
+	query := fmt.Sprintf("SELECT %s FROM %s AS %s%s%s%s", strings.Join(sel, ", "), q(t.Name), a, where, ord, lim)
+	return s.writeTx(func() (*mysql.Result, error) {
+		st, err := x.ParseOne(query)
+		if err != nil {
+			return nil, fmt.Errorf("internal: %w (%s)", err, query)
+		}
+		if _, err := x.Rewrite(st); err != nil {
+			return nil, err
+		}
+		out, err := x.Restore(st)
+		if err != nil {
+			return nil, err
+		}
+		r, err := s.exec(out, false)
+		if err != nil {
+			return nil, err
+		}
+		np, nc := len(t.PK), len(t.Columns)
+		var oldKeys []key
+		var rows [][]ast.ExprNode
+		var changed uint64
+		for i := 0; i < r.RowNumber(); i++ {
+			k := make(key, np)
+			for j := range k {
+				k[j], _ = r.GetString(i, j)
+			}
+			oldKeys = append(oldKeys, k)
+			var row []ast.ExprNode
+			var newAssigned []string
+			for j := 0; j < nc; j++ {
+				if null, _ := r.IsNull(i, np+j); null {
+					row = append(row, ast.NewValueExpr(nil, "", ""))
+					if _, ok := exprs[strings.ToLower(t.Columns[j])]; ok {
+						newAssigned = append(newAssigned, "\x00NULL")
+					}
+					continue
+				}
+				v, _ := r.GetString(i, np+j)
+				row = append(row, ast.NewValueExpr(v, "", ""))
+				if _, ok := exprs[strings.ToLower(t.Columns[j])]; ok {
+					newAssigned = append(newAssigned, v)
+				}
+			}
+			for j := range oldVals {
+				ov := "\x00NULL"
+				if null, _ := r.IsNull(i, np+nc+j); !null {
+					ov, _ = r.GetString(i, np+nc+j)
+				}
+				if ov != newAssigned[j] {
+					changed++
+					break
+				}
+			}
+			rows = append(rows, row)
+		}
+		if len(rows) == 0 {
+			return &mysql.Result{}, nil
+		}
+		if err := s.lockKeys(t, oldKeys); err != nil {
+			return nil, err
+		}
+		s.txWrites[t.Name] = t
+		// 1. the old versions go (tombstones in the branch)
+		if err := s.copyUp(x, t, t.Name, oldKeys, ""); err != nil {
+			return nil, err
+		}
+		if _, err := s.nativeOnOwnRows(x, t, t.Name, "", fmt.Sprintf("%s.%s = 1", q(t.Name), q(catalog.ColDeleted)), oldKeys, "", "", ""); err != nil {
+			return nil, err
+		}
+		// 2. the new versions come, with every INSERT check
+		ins := &ast.InsertStmt{
+			Table: &ast.TableRefsClause{TableRefs: &ast.Join{Left: &ast.TableSource{Source: &ast.TableName{Name: ast.NewCIStr(t.Name)}}}},
+			Lists: rows,
+		}
+		for _, c := range t.Columns {
+			ins.Columns = append(ins.Columns, &ast.ColumnName{Name: ast.NewCIStr(c)})
+		}
+		if _, err := s.insertRows(x, ins, t); err != nil {
+			return nil, err
+		}
+		// 3. references to keys that moved away: ON UPDATE RESTRICT
+		if err := s.applyParentFKsMode(x, t, 0, true); err != nil {
+			return nil, err
+		}
+		return &mysql.Result{AffectedRows: changed, StatusMessage: fmt.Sprintf("Rows matched: %d  Changed: %d  Warnings: 0", len(rows), changed)}, nil
+	})
+}
+
+// colSubst replaces references to already-assigned columns by their new
+// value expressions.
+type colSubst struct {
+	alias string
+	exprs map[string]string
+	x     *rewrite.Ctx
+}
+
+func (c *colSubst) Enter(n ast.Node) (ast.Node, bool) {
+	if _, ok := n.(*ast.SubqueryExpr); ok {
+		return n, true
+	}
+	return n, false
+}
+
+func (c *colSubst) Leave(n ast.Node) (ast.Node, bool) {
+	ce, ok := n.(*ast.ColumnNameExpr)
+	if !ok || (ce.Name.Table.O != "" && !strings.EqualFold(ce.Name.Table.O, c.alias)) {
+		return n, true
+	}
+	e, ok := c.exprs[strings.ToLower(ce.Name.Name.O)]
+	if !ok {
+		return n, true
+	}
+	st, err := c.x.ParseOne("SELECT " + e)
+	if err != nil {
+		return n, true
+	}
+	return st.(*ast.SelectStmt).Fields.Fields[0].Expr, true
 }

@@ -107,12 +107,12 @@ func (g *gen) phone(nation int) string {
 	return fmt.Sprintf("%d-%03d-%03d-%04d", nation+10, g.between(100, 999), g.between(100, 999), g.between(1000, 9999))
 }
 
-func q(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+func q(s string) string      { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 func day(t time.Time) string { return "'" + t.Format("2006-01-02") + "'" }
 
 // Data holds generated rows as SQL value tuples per table.
 type Data struct {
-	Rows                                   map[string][]string
+	Rows                                  map[string][]string
 	Parts, Suppliers, Customers, MaxOrder int
 }
 

@@ -1,0 +1,90 @@
+package proxy
+
+import (
+	"fmt"
+	"log"
+	"time"
+
+	"github.com/go-mysql-org/go-mysql/client"
+
+	"github.com/givia/branchmysql/internal/catalog"
+)
+
+// Background maintenance, on a connection of its own:
+//   - every second: reload the catalog if another proxy process changed it;
+//   - every minute: delete lock records no transaction holds (the lock table
+//     otherwise grows by one row per key ever written per branch).
+
+func (p *Proxy) maintain() {
+	var conn *client.Conn
+	connect := func() bool {
+		if conn != nil {
+			return true
+		}
+		c, err := client.Connect(p.cfg.BackendAddr, p.cfg.BackendUser, p.cfg.BackendPassword, p.cfg.BackendDB)
+		if err != nil {
+			return false
+		}
+		conn = c
+		return true
+	}
+	sec := time.NewTicker(time.Second)
+	defer sec.Stop()
+	lastPurge := time.Now()
+	for range sec.C {
+		if !connect() {
+			continue
+		}
+		if err := p.cat.Refresh(conn); err != nil {
+			conn.Close()
+			conn = nil
+			continue
+		}
+		if time.Since(lastPurge) >= p.purgeEvery {
+			lastPurge = time.Now()
+			if n, err := p.purgeLocks(conn); err != nil {
+				if p.cfg.Verbose {
+					log.Printf("lock purge: %v", err)
+				}
+				conn.Close()
+				conn = nil
+			} else if n > 0 && p.cfg.Verbose {
+				log.Printf("lock purge: removed %d idle lock records", n)
+			}
+		}
+	}
+}
+
+// purgeLocks deletes lock records nobody holds: rows locked by an open
+// transaction are skipped (SKIP LOCKED), and a session that wants a purged
+// key simply inserts it again.
+func (p *Proxy) purgeLocks(conn *client.Conn) (int, error) {
+	total := 0
+	for {
+		if _, err := conn.Execute("BEGIN"); err != nil {
+			return total, err
+		}
+		r, err := conn.Execute(fmt.Sprintf("SELECT table_id, branch_id, HEX(lock_key) FROM %s LIMIT 1000 FOR UPDATE SKIP LOCKED", p.cat.T(catalog.LocksTable)))
+		if err != nil {
+			conn.Execute("ROLLBACK")
+			return total, err
+		}
+		n := r.RowNumber()
+		for i := 0; i < n; i++ {
+			tid, _ := r.GetInt(i, 0)
+			bid, _ := r.GetInt(i, 1)
+			key, _ := r.GetString(i, 2)
+			if _, err := conn.Execute(fmt.Sprintf("DELETE FROM %s WHERE table_id = %d AND branch_id = %d AND lock_key = X'%s'", p.cat.T(catalog.LocksTable), tid, bid, key)); err != nil {
+				conn.Execute("ROLLBACK")
+				return total, err
+			}
+		}
+		if _, err := conn.Execute("COMMIT"); err != nil {
+			return total, err
+		}
+		total += n
+		if n < 1000 {
+			return total, nil
+		}
+	}
+}

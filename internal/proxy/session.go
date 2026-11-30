@@ -6,17 +6,18 @@ import (
 	"log"
 	"regexp"
 	"runtime/debug"
+	"strings"
 	"sync/atomic"
 	"time"
-	"strings"
 
 	"github.com/go-mysql-org/go-mysql/client"
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/server"
+	"github.com/go-mysql-org/go-mysql/stmt"
 	pkgerrors "github.com/pingcap/errors"
-	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/charset"
 	pmysql "github.com/pingcap/tidb/pkg/parser/mysql"
 	_ "github.com/pingcap/tidb/pkg/parser/test_driver"
 
@@ -48,10 +49,10 @@ type Session struct {
 	txWrites   map[string]*catalog.Table
 	beConnID   int64
 
-	multiStmts  bool         // client enabled multi-statement queries
-	sqlPrep     map[string]*sqlPrepared
-	sqlMode     string       // session sql_mode as text
-	fkChecks    bool         // @@foreign_key_checks
+	multiStmts bool // client enabled multi-statement queries
+	sqlPrep    map[string]*sqlPrepared
+	sqlMode    string // session sql_mode as text
+	fkChecks   bool   // @@foreign_key_checks
 
 	// Isolation as the application set it. The backend transaction always
 	// runs at READ COMMITTED (the proxy's own reads need the latest committed
@@ -70,10 +71,10 @@ type Session struct {
 	pendingWarnings *mysql.Result
 	lastWarnings    *mysql.Result
 	keepWarnings    bool
-	broken      bool         // backend connection lost: close the client too
-	busy        atomic.Bool  // a command is being handled
-	lastActive  atomic.Int64 // unix nanos of the last command
-	waitTimeout atomic.Int64 // session wait_timeout in seconds
+	broken          bool         // backend connection lost: close the client too
+	busy            atomic.Bool  // a command is being handled
+	lastActive      atomic.Int64 // unix nanos of the last command
+	waitTimeout     atomic.Int64 // session wait_timeout in seconds
 }
 
 // reapIdle closes the client connection after wait_timeout seconds of
@@ -361,7 +362,55 @@ func (s *Session) HandleStmtPrepare(query string) (int, int, any, error) {
 		return 0, 0, nil, rewrite.Unsupported("multiple statements in one prepared statement")
 	}
 	n := rewrite.CountParams(stmts[0])
+	// Result-set statements: prepare them on MySQL (rewritten if they read
+	// branched tables, ? markers kept) to report the real column and
+	// parameter definitions; some drivers (JDBC) need them before executing.
+	switch stmts[0].(type) {
+	case *ast.SelectStmt, *ast.SetOprStmt:
+		if ps := s.describePrepared(stmts[0], query, n); ps != nil {
+			return ps.Params, ps.Columns, ps, nil
+		}
+	}
 	return n, 0, &prepared{params: n}, nil
+}
+
+func (s *Session) describePrepared(st ast.StmtNode, query string, params int) *stmt.PreparedStmt {
+	x := s.ctx()
+	text := query
+	var res *rewrite.Result
+	if s.touchesManaged(x, st) {
+		rewrite.PreserveFieldNames(st)
+		var err error
+		if res, err = x.Rewrite(st); err != nil {
+			return nil
+		}
+		if text, err = x.Restore(st); err != nil {
+			return nil
+		}
+	}
+	bs, err := s.be.Prepare(text)
+	if err != nil {
+		return nil
+	}
+	defer bs.Close()
+	if bs.Params != params {
+		return nil
+	}
+	ps := &stmt.PreparedStmt{Params: params, Columns: bs.Columns, RawParamFields: bs.RawParamFields, RawColumnFields: bs.RawColumnFields}
+	if res != nil && len(bs.RawColumnFields) > 0 {
+		fields := make([]*mysql.Field, len(bs.RawColumnFields))
+		for i, raw := range bs.RawColumnFields {
+			fields[i] = &mysql.Field{}
+			if err := fields[i].Parse(raw); err != nil {
+				return ps
+			}
+		}
+		s.fixMetadata(&mysql.Result{Resultset: &mysql.Resultset{Fields: fields}}, res)
+		for i, f := range fields {
+			ps.RawColumnFields[i] = f.Dump()
+		}
+	}
+	return ps
 }
 
 func (s *Session) HandleStmtExecute(_ any, query string, args []any) (*mysql.Result, error) {
@@ -471,6 +520,9 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 			if r, ok, xerr := s.explainVariant(sql, args, binary); ok {
 				return r, xerr
 			}
+			if explainPrefix.MatchString(sql) {
+				return s.passthrough(sql, args, binary) // EXPLAIN of DML: plan only
+			}
 			return nil, rewrite.Unsupported(fmt.Sprintf("this statement on branched tables (parser: %v)", err))
 		}
 		return s.passthrough(sql, args, binary)
@@ -544,9 +596,8 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 			}
 			return s.generic(x, st, sql, args, binary)
 		}
-		if s.touchesManaged(x, st) {
-			return nil, rewrite.Unsupported("EXPLAIN of data-modifying statements on branched tables")
-		}
+		// EXPLAIN of INSERT/UPDATE/DELETE executes nothing: MySQL shows the
+		// plan of the statement on the physical tables.
 		return s.passthrough(sql, args, binary)
 	case *ast.BeginStmt:
 		if n.AsOf != nil || n.CausalConsistencyOnly {
@@ -803,7 +854,8 @@ func (s *Session) explainVariant(sql string, args []any, binary bool) (*mysql.Re
 	switch inner.(type) {
 	case *ast.SelectStmt, *ast.SetOprStmt:
 	default:
-		return nil, true, rewrite.Unsupported("EXPLAIN of data-modifying statements on branched tables")
+		r, err := s.passthrough(sql, args, binary) // EXPLAIN of DML: plan only
+		return r, true, err
 	}
 	rewrite.PreserveFieldNames(inner)
 	if _, err := x.Rewrite(inner); err != nil {

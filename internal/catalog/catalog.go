@@ -25,6 +25,7 @@ const (
 	ReservedPrefix = "_bm_"
 
 	BranchesTable = "_bm_branches"
+	VersionTable  = "_bm_catalog"
 	ViewsTable    = "_bm_views"
 	TablesTable   = "_bm_tables"
 	LocksTable    = "_bm_locks"
@@ -115,6 +116,7 @@ type ForeignKey struct {
 	Parent     string
 	ParentCols []string // referenced columns: the parent's PK or a UNIQUE key
 	OnDelete   string   // RESTRICT (also NO ACTION), CASCADE or SET NULL
+	OnUpdate   string   // as MySQL reports it; applies when a referenced key moves
 }
 
 // Describe renders the constraint as MySQL does in FK error messages.
@@ -134,8 +136,8 @@ func encodeFKs(fks []*ForeignKey) string {
 	var parts []string
 	for _, f := range fks {
 		p := f.Name + ":" + strings.Join(f.Cols, ",") + ">" + f.Parent + ":" + strings.Join(f.ParentCols, ",")
-		if f.OnDelete != "" && f.OnDelete != "RESTRICT" {
-			p += "@" + f.OnDelete
+		if (f.OnDelete != "" && f.OnDelete != "RESTRICT") || (f.OnUpdate != "" && f.OnUpdate != "RESTRICT") {
+			p += "@" + f.OnDelete + "@" + f.OnUpdate
 		}
 		parts = append(parts, p)
 	}
@@ -150,12 +152,16 @@ func decodeFKs(s string) []*ForeignKey {
 			continue
 		}
 		name, cols, _ := strings.Cut(child, ":")
-		parent, rule, _ := strings.Cut(parent, "@")
+		parent, rules, _ := strings.Cut(parent, "@")
+		rule, upd, _ := strings.Cut(rules, "@")
 		if rule == "" {
 			rule = "RESTRICT"
 		}
+		if upd == "" {
+			upd = "RESTRICT"
+		}
 		ptab, pcols, _ := strings.Cut(parent, ":")
-		out = append(out, &ForeignKey{Name: name, Cols: strings.Split(cols, ","), Parent: ptab, ParentCols: strings.Split(pcols, ","), OnDelete: rule})
+		out = append(out, &ForeignKey{Name: name, Cols: strings.Split(cols, ","), Parent: ptab, ParentCols: strings.Split(pcols, ","), OnDelete: rule, OnUpdate: upd})
 	}
 	return out
 }
@@ -215,7 +221,7 @@ func (c *Catalog) SaveView(conn *client.Conn, v *View) error {
 		v.Name, strings.Join(v.Cols, ","), v.SQL); err != nil {
 		return err
 	}
-	return c.Load(conn)
+	return c.changed(conn)
 }
 
 // DropView removes a logical view.
@@ -223,7 +229,7 @@ func (c *Catalog) DropView(conn *client.Conn, name string) error {
 	if _, err := conn.Execute(fmt.Sprintf("DELETE FROM %s WHERE name = ?", c.T(ViewsTable)), name); err != nil {
 		return err
 	}
-	return c.Load(conn)
+	return c.changed(conn)
 }
 
 // UniqueKey is one logical UNIQUE constraint.
@@ -324,6 +330,7 @@ type Catalog struct {
 	MetaDB string
 
 	mu       sync.RWMutex
+	version  int64 // _bm_catalog.version this cache was loaded at
 	tables   map[string]*Table
 	views    map[string]*View
 	branches map[int64]*Branch
@@ -368,6 +375,11 @@ func (c *Catalog) Bootstrap(conn *client.Conn) error {
 			managed_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
 			UNIQUE KEY name_uq (name)
 		) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS ` + c.T(VersionTable) + ` (
+			id TINYINT NOT NULL PRIMARY KEY,
+			version BIGINT NOT NULL
+		) ENGINE=InnoDB`,
+		`INSERT IGNORE INTO ` + c.T(VersionTable) + ` VALUES (1, 0)`,
 		`CREATE TABLE IF NOT EXISTS ` + c.T(ViewsTable) + ` (
 			name VARCHAR(64) NOT NULL PRIMARY KEY,
 			cols TEXT NULL,
@@ -405,8 +417,38 @@ func (c *Catalog) Bootstrap(conn *client.Conn) error {
 	return c.Load(conn)
 }
 
+// changed records a catalog change for other proxy processes (they poll the
+// version, see Refresh) and reloads this cache.
+func (c *Catalog) changed(conn *client.Conn) error {
+	if _, err := conn.Execute(`UPDATE ` + c.T(VersionTable) + ` SET version = version + 1 WHERE id = 1`); err != nil {
+		return err
+	}
+	return c.Load(conn)
+}
+
+// Refresh reloads the catalog if another proxy changed it.
+func (c *Catalog) Refresh(conn *client.Conn) error {
+	r, err := conn.Execute(`SELECT version FROM ` + c.T(VersionTable) + ` WHERE id = 1`)
+	if err != nil {
+		return err
+	}
+	v, _ := r.GetInt(0, 0)
+	c.mu.RLock()
+	same := v == c.version
+	c.mu.RUnlock()
+	if same {
+		return nil
+	}
+	return c.Load(conn)
+}
+
 // Load (re)reads branches and managed tables.
 func (c *Catalog) Load(conn *client.Conn) error {
+	vr, err := conn.Execute(`SELECT version FROM ` + c.T(VersionTable) + ` WHERE id = 1`)
+	if err != nil {
+		return err
+	}
+	version, _ := vr.GetInt(0, 0)
 	if err := c.loadBranches(conn); err != nil {
 		return err
 	}
@@ -432,7 +474,7 @@ func (c *Catalog) Load(conn *client.Conn) error {
 		tables[name] = t
 	}
 	views := map[string]*View{}
-	vr, err := conn.Execute(`SELECT name, IFNULL(cols, ''), definition FROM ` + c.T(ViewsTable))
+	vr, err = conn.Execute(`SELECT name, IFNULL(cols, ''), definition FROM ` + c.T(ViewsTable))
 	if err != nil {
 		return err
 	}
@@ -449,6 +491,7 @@ func (c *Catalog) Load(conn *client.Conn) error {
 	c.mu.Lock()
 	c.tables = tables
 	c.views = views
+	c.version = version
 	c.mu.Unlock()
 	return nil
 }
@@ -784,11 +827,14 @@ func (c *Catalog) ManageTables(conn *client.Conn, names []string) error {
 				k := f.child + "." + f.name
 				fk := byName[k]
 				if fk == nil {
-					rule := f.delRule
+					rule, upd := f.delRule, f.updRule
 					if rule == "NO ACTION" {
 						rule = "RESTRICT"
 					}
-					fk = &ForeignKey{Name: f.name, Parent: f.parent, OnDelete: rule}
+					if upd == "NO ACTION" {
+						upd = "RESTRICT"
+					}
+					fk = &ForeignKey{Name: f.name, Parent: f.parent, OnDelete: rule, OnUpdate: upd}
 					byName[k] = fk
 					order = append(order, k)
 				}
@@ -853,7 +899,7 @@ func (c *Catalog) ManageTables(conn *client.Conn, names []string) error {
 			}
 		}
 	}
-	return c.Load(conn)
+	return c.changed(conn)
 }
 
 // ManageTable converts an ordinary InnoDB table into a branch-aware table.
@@ -1004,7 +1050,7 @@ func (c *Catalog) ManageTable(conn *client.Conn, name string) error {
 	if _, err := conn.Execute(fmt.Sprintf("INSERT INTO %s (name, pk_columns, unique_keys, index_defs) VALUES (?, ?, ?, ?)", c.T(TablesTable)), name, strings.Join(pk, ","), encodeUniques(uniques), encodeIndexDefs(idxDefs)); err != nil {
 		return err
 	}
-	return c.Load(conn)
+	return c.changed(conn)
 }
 
 func unsupported(what string) error {
@@ -1059,7 +1105,7 @@ func (c *Catalog) Forget(conn *client.Conn, names []string) error {
 			return err
 		}
 	}
-	return c.Load(conn)
+	return c.changed(conn)
 }
 
 // AllBranches lists every branch.
@@ -1081,7 +1127,7 @@ func (c *Catalog) SetConstraints(conn *client.Conn, table string, us []*UniqueKe
 		encodeUniques(us), encodeFKs(fks), encodeIndexDefs(idx), table); err != nil {
 		return err
 	}
-	return c.Load(conn)
+	return c.changed(conn)
 }
 
 // RenameTable follows a RENAME TABLE of a managed table, including the
@@ -1115,7 +1161,7 @@ func (c *Catalog) RenameTable(conn *client.Conn, old, newName string) error {
 			return err
 		}
 	}
-	return c.Load(conn)
+	return c.changed(conn)
 }
 
 // NewStatic builds a catalog from in-memory definitions (tests, tools).

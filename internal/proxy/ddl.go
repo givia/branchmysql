@@ -150,7 +150,9 @@ func (s *Session) doAlter(x *rewrite.Ctx, n *ast.AlterTableStmt, t *catalog.Tabl
 	idx := copyDefs(t.IndexDefs)
 	var added []*catalog.UniqueKey
 	renameTo := ""
-	refuse := func(what string) (*mysql.Result, error) { return nil, rewrite.Unsupported(what + " on branched tables") }
+	refuse := func(what string) (*mysql.Result, error) {
+		return nil, rewrite.Unsupported(what + " on branched tables")
+	}
 	var keep []*ast.AlterTableSpec
 	for _, sp := range n.Specs {
 		switch sp.Tp {
