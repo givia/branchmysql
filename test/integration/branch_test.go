@@ -562,6 +562,12 @@ func TestUnsupportedIsExplicit(t *testing.T) {
 	expectErr(t, err, 1055)
 	expect(t, rows(t, a, "SELECT city, COUNT(*) FROM customer WHERE city IN ('Delft', 'Utrecht') GROUP BY city ORDER BY city"), "Delft|1", "Utrecht|1")
 
+	// Index hints reach the physical table (and are validated by MySQL); _rowid works.
+	expect(t, rows(t, a, "SELECT id FROM customer FORCE INDEX (city_lookup) WHERE city = 'Delft'"), "4")
+	_, err = a.ExecContext(ctx, "SELECT id FROM customer USE INDEX (no_such_index)")
+	expectErr(t, err, 1176)
+	expect(t, rows(t, a, "SELECT _rowid, name FROM customer WHERE _rowid = 4"), "4|Dave")
+
 	// SHOW WARNINGS describes the user's statement, not the proxy's COMMIT.
 	mustExec(t, a, "SET SESSION sql_mode = ''")
 	r, err := a.ExecContext(ctx, "INSERT INTO customer (id, name, city) VALUES (300, REPEAT('n', 120), 'x')")

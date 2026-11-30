@@ -132,6 +132,7 @@ func (x *Ctx) Rewrite(n ast.Node, skip ...*ast.TableSource) (*Result, error) {
 	for _, s := range skip {
 		v.skip[s] = true
 	}
+	n.Accept(&rowidFinder{found: &v.rowid})
 	n.Accept(v)
 	if v.err != nil {
 		return nil, v.err
@@ -147,7 +148,18 @@ type visitor struct {
 	skip   map[*ast.TableSource]bool
 	res    *Result
 	err    error
+	rowid  bool // the statement uses _rowid
 }
+
+type rowidFinder struct{ found *bool }
+
+func (f *rowidFinder) Enter(n ast.Node) (ast.Node, bool) {
+	if c, ok := n.(*ast.ColumnName); ok && c.Name.L == "_rowid" {
+		*f.found = true
+	}
+	return n, *f.found
+}
+func (f *rowidFinder) Leave(n ast.Node) (ast.Node, bool) { return n, true }
 
 func (v *visitor) addWith(w *ast.WithClause) {
 	if w == nil {
@@ -262,10 +274,28 @@ func (v *visitor) Enter(n ast.Node) (ast.Node, bool) {
 			alias = tn.Name
 		}
 		view := &View{Table: t, Chain: v.x.Chain, Meta: meta}
+		// MySQL's _rowid names a single-column integer primary key.
+		view.RowID = v.rowid && len(t.PK) == 1 && len(t.PKKind) == 1 && t.PKKind[0] != catalog.KeyString
 		if v.x.Opts.PointLookups {
 			view.Point = v.pointKey(t, alias.L)
 		}
 		sql := view.SQL(v.x.Opts)
+		if len(tn.IndexHints) > 0 {
+			// Index hints apply to the physical scan (the index names are
+			// the application's), so MySQL also validates them (1176, 1221).
+			var hints []string
+			flags := format.RestoreKeyWordUppercase | format.RestoreNameBackQuotes
+			for _, h := range tn.IndexHints {
+				var sb strings.Builder
+				if err := h.Restore(format.NewRestoreCtx(flags, &sb)); err != nil {
+					v.err = err
+					return n, true
+				}
+				hints = append(hints, sb.String())
+			}
+			from := q(t.Name) + " AS `_bm_t`"
+			sql = strings.ReplaceAll(sql, from, from+" "+strings.Join(hints, " "))
+		}
 		stmt, err := v.x.ParseOne(sql)
 		if err != nil {
 			v.err = fmt.Errorf("internal: parse view: %w (%s)", err, sql)

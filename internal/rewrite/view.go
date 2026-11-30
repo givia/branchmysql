@@ -51,6 +51,8 @@ type View struct {
 	Meta bool
 	// Point, when non-nil, holds one SQL constant per PK column.
 	Point []string
+	// RowID adds the primary key again as _rowid.
+	RowID bool
 }
 
 func q(s string) string { return catalog.QuoteIdent(s) }
@@ -59,6 +61,9 @@ func (v *View) cols(alias string) []string {
 	var out []string
 	for _, c := range v.Table.Columns {
 		out = append(out, alias+"."+q(c))
+	}
+	if v.RowID {
+		out = append(out, alias+"."+q(v.Table.PK[0])+" AS `_rowid`")
 	}
 	return out
 }
