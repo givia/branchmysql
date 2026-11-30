@@ -92,10 +92,11 @@ the schema is shared, data stays per branch); logical UNIQUE keys and foreign
 keys (RESTRICT, CASCADE, SET NULL), enforced on the rows each branch can see;
 BEGIN/COMMIT/ROLLBACK, savepoints and autocommit with atomic revision
 publication; READ COMMITTED and MySQL's default REPEATABLE READ; logical row
-locks for every write path and `SELECT … FOR UPDATE/SHARE`; multi-statement
+locks for every write path and `SELECT … FOR UPDATE/SHARE`, with range
+(predicate) locks against phantoms in REPEATABLE READ; multi-statement
 queries; historical reads; prepared statements with binary-protocol results;
 TLS; introspection (`SHOW CREATE TABLE`, `information_schema`) that shows the
 application's schema; LAST_INSERT_ID, affected rows, warnings and MySQL error
-codes; views over branched tables (read through each branch). Range/gap
-locks, SERIALIZABLE and primary-key updates are **refused with error 1235**, never silently approximated.
+codes; views over branched tables (read through each branch). SERIALIZABLE
+and primary-key updates are **refused with error 1235**, never silently approximated.
 See [docs/ARCHITECTURE.md §7–8](docs/ARCHITECTURE.md#7-compatibility-status).

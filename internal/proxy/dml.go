@@ -290,10 +290,21 @@ func (s *Session) lockForSelect(x *rewrite.Ctx, sel *ast.SelectStmt, t *catalog.
 	// A primary-key equality also locks a key that does not exist (yet), so a
 	// concurrent INSERT of that key waits, like InnoDB's lock on a unique
 	// index lookup.
-	if k := pointKeyFromWhere(sel.Where, t, alias); k != nil {
-		keys = append(keys, k)
+	point := pointKeyFromWhere(sel.Where, t, alias)
+	if point != nil {
+		keys = append(keys, point)
 	}
-	return s.lockKeys(t, keys)
+	if err := s.lockKeys(t, keys); err != nil {
+		return err
+	}
+	// In REPEATABLE READ the range stays locked (gap/next-key locks); a
+	// primary-key equality is covered by the key lock alone, as in InnoDB.
+	// Registered once the key locks are held, so a transaction still queued
+	// for a key never owns a range.
+	if s.rangeLocking() && point == nil {
+		return s.lockRange(t, alias, sel.Where, x)
+	}
+	return nil
 }
 
 func pointKeyFromWhere(where ast.ExprNode, t *catalog.Table, alias string) key {
@@ -440,6 +451,12 @@ func (s *Session) updateLike(x *rewrite.Ctx, t *catalog.Table, alias string, whe
 		return nil, err
 	}
 	return s.writeTx(func() (*mysql.Result, error) {
+		rangeLock := func() error {
+			if s.rangeLocking() && pointKeyFromWhere(whereN, t, alias) == nil {
+				return s.lockRange(t, alias, whereN, x)
+			}
+			return nil
+		}
 		// 1. which logical rows does the statement address (latest committed
 		//    state + own writes)?
 		keys, err := s.candidates(x, t, alias, where, order, limit)
@@ -447,10 +464,14 @@ func (s *Session) updateLike(x *rewrite.Ctx, t *catalog.Table, alias string, whe
 			return nil, err
 		}
 		if len(keys) == 0 {
-			return &mysql.Result{}, nil
+			return &mysql.Result{}, rangeLock() // an empty range stays empty
 		}
-		// 2. serialize with other writers of those rows in this branch.
+		// 2. serialize with other writers of those rows in this branch; in
+		//    REPEATABLE READ also lock the range (after the keys are held).
 		if err := s.lockKeys(t, keys); err != nil {
+			return nil, err
+		}
+		if err := rangeLock(); err != nil {
 			return nil, err
 		}
 		s.txWrites[t.Name] = t

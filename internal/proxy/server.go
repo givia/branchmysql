@@ -61,9 +61,10 @@ const BranchSeparator = "+"
 
 // Proxy is a running BranchMySQL instance.
 type Proxy struct {
-	cfg Config
-	cat *catalog.Catalog
-	srv *server.Server
+	cfg   Config
+	cat   *catalog.Catalog
+	srv   *server.Server
+	preds *predRegistry
 }
 
 // New connects to the backend, bootstraps metadata and prepares the server.
@@ -108,7 +109,7 @@ func New(cfg Config) (*Proxy, error) {
 	if err := srv.SetCapability(mysql.CLIENT_FOUND_ROWS | mysql.CLIENT_MULTI_STATEMENTS); err != nil {
 		return nil, err
 	}
-	return &Proxy{cfg: cfg, cat: cat, srv: srv}, nil
+	return &Proxy{cfg: cfg, cat: cat, srv: srv, preds: newPredRegistry()}, nil
 }
 
 // Catalog exposes the metadata cache (used by tests and tools).

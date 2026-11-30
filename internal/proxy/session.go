@@ -61,6 +61,8 @@ type Session struct {
 	txIso   string // level of the open transaction
 	snapRev int64  // pinned snapshot revision of the own branch, -1 = none
 
+	lockWaitTimeout int64 // @@innodb_lock_wait_timeout, for predicate-lock waits
+
 	// Warnings of the user's statement when the proxy ran statements of its
 	// own after it (COMMIT, checks, ALTER for auto-manage): MySQL's
 	// SHOW WARNINGS would describe those instead.
@@ -179,6 +181,7 @@ func (s *Session) init(c *server.Conn) error {
 }
 
 func (s *Session) close() {
+	s.p.preds.release(s)
 	if s.be != nil {
 		if s.inTx {
 			_, _ = s.be.Execute("ROLLBACK")
@@ -201,10 +204,11 @@ func (s *Session) setBranch(b *catalog.Branch, asOf int64) error {
 }
 
 func (s *Session) refreshSQLMode() error {
-	r, err := s.be.Execute("SELECT @@SESSION.sql_mode, @@SESSION.wait_timeout, @@SESSION.foreign_key_checks")
+	r, err := s.be.Execute("SELECT @@SESSION.sql_mode, @@SESSION.wait_timeout, @@SESSION.foreign_key_checks, @@SESSION.innodb_lock_wait_timeout")
 	if err != nil {
 		return err
 	}
+	s.lockWaitTimeout, _ = r.GetInt(0, 3)
 	fkc, _ := r.GetInt(0, 2)
 	s.fkChecks = fkc != 0
 	modeStr, _ := r.GetString(0, 0)
@@ -410,7 +414,19 @@ func (s *Session) handle(sql string, args []any, binary bool) (r *mysql.Result, 
 		}
 	}()
 	s.pendingWarnings, s.keepWarnings = nil, false
-	r, err = s.handle0(sql, args, binary)
+	for {
+		r, err = s.handle0(sql, args, binary)
+		var ra *retryAfter
+		if !errors.As(err, &ra) {
+			break
+		}
+		if err = s.waitAny([]*Session{ra.owner}, []chan struct{}{ra.done}); err != nil {
+			if isTxAborting(err) {
+				s.endTx()
+			}
+			break
+		}
+	}
 	if !s.keepWarnings {
 		s.lastWarnings = s.pendingWarnings
 		if err != nil {
@@ -1003,6 +1019,7 @@ func (s *Session) endTx() {
 	s.inTx = false
 	s.txWrites = nil
 	s.snapRev = -1
+	s.p.preds.release(s)
 }
 
 // commitTx publishes the transaction's rows as the branch's next revision and
@@ -1073,6 +1090,23 @@ func (s *Session) writeTx(fn func() (*mysql.Result, error)) (*mysql.Result, erro
 		return nil, err
 	}
 	r, err := fn()
+	if err == nil && len(s.txWrites) > 0 {
+		// A row falling into another transaction's locked range: undo the
+		// statement, so it holds nothing while waiting, and let handle()
+		// run it again once the range is free.
+		var l *predLock
+		if l, err = s.predicateConflict(); err == nil && l != nil {
+			if auto {
+				_, _ = s.rollbackTx()
+			} else {
+				_, _ = s.be.Execute("ROLLBACK TO SAVEPOINT _bm_stmt")
+			}
+			return nil, &retryAfter{owner: l.owner, done: l.done}
+		}
+		if err == nil {
+			s.p.preds.noteWrites(s, s.branch.ID, s.txWrites)
+		}
+	}
 	if err != nil {
 		if isTxAborting(err) {
 			s.endTx()

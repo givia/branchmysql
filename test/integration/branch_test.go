@@ -1268,3 +1268,119 @@ func TestLogicalViews(t *testing.T) {
 	_, err = a.ExecContext(ctx, "SELECT * FROM big_spenders")
 	expectErr(t, err, 1146)
 }
+
+func TestRangeLocks(t *testing.T) {
+	e := newEnv(t, "bm_range", defaultOpts(), shopSchema, "customer", "orders")
+	ctx := context.Background()
+	integ := e.conn(t, "")
+	mustExec(t, integ, "BRANCH CREATE A")
+	mustExec(t, integ, "BRANCH CREATE B")
+	t1, t2, other := e.conn(t, "A"), e.conn(t, "A"), e.conn(t, "B")
+
+	// run executes q on c in the background and reports when it finished.
+	run := func(c *sql.Conn, q string) chan error {
+		ch := make(chan error, 1)
+		go func() {
+			_, err := c.ExecContext(ctx, q)
+			ch <- err
+		}()
+		return ch
+	}
+	blocked := func(ch chan error) bool {
+		select {
+		case err := <-ch:
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			return false
+		case <-time.After(600 * time.Millisecond):
+			return true
+		}
+	}
+
+	// A range FOR UPDATE blocks inserts into the range (no phantoms)...
+	mustExec(t, t1, "BEGIN")
+	expect(t, rows(t, t1, "SELECT id FROM customer WHERE city = 'Amsterdam' FOR UPDATE"), "1", "2", "5")
+	ins := run(t2, "INSERT INTO customer (id, name, city) VALUES (80, 'Phantom', 'Amsterdam')")
+	if !blocked(ins) {
+		t.Fatal("insert into a locked range did not wait")
+	}
+	// ...and updates moving a row into it, but not writes outside it or in
+	// another branch.
+	mustExec(t, other, "INSERT INTO customer (id, name, city) VALUES (80, 'OtherBranch', 'Amsterdam')")
+	t3 := e.conn(t, "A")
+	mustExec(t, t3, "INSERT INTO customer (id, name, city) VALUES (81, 'Outside', 'Delft')")
+	mv := run(t3, "UPDATE customer SET city = 'Amsterdam' WHERE id = 81")
+	if !blocked(mv) {
+		t.Fatal("update into a locked range did not wait")
+	}
+	expect(t, rows(t, t1, "SELECT id FROM customer WHERE city = 'Amsterdam' FOR UPDATE"), "1", "2", "5") // still no phantom
+	mustExec(t, t1, "COMMIT")
+	if err := <-ins; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-mv; err != nil {
+		t.Fatal(err)
+	}
+	expect(t, rows(t, t1, "SELECT COUNT(*) FROM customer WHERE city = 'Amsterdam'"), "5")
+
+	// A range UPDATE in a transaction locks its range too.
+	mustExec(t, t1, "BEGIN")
+	mustExec(t, t1, "UPDATE customer SET name = UPPER(name) WHERE city = 'Utrecht'")
+	ins = run(t2, "INSERT INTO customer (id, name, city) VALUES (82, 'Late', 'Utrecht')")
+	if !blocked(ins) {
+		t.Fatal("insert into an updated range did not wait")
+	}
+	mustExec(t, t1, "COMMIT")
+	if err := <-ins; err != nil {
+		t.Fatal(err)
+	}
+
+	// The lock holder waits for uncommitted rows that match.
+	mustExec(t, t2, "BEGIN")
+	mustExec(t, t2, "INSERT INTO customer (id, name, city) VALUES (83, 'Pending', 'Zwolle')")
+	mustExec(t, t1, "BEGIN")
+	sel := make(chan []string, 1)
+	go func() { sel <- rows(t, t1, "SELECT id FROM customer WHERE city = 'Zwolle' FOR UPDATE") }()
+	select {
+	case got := <-sel:
+		t.Fatalf("locking read did not wait for the uncommitted insert: %q", got)
+	case <-time.After(600 * time.Millisecond):
+	}
+	mustExec(t, t2, "COMMIT")
+	expect(t, <-sel, "83")
+	mustExec(t, t1, "COMMIT")
+
+	// READ COMMITTED takes no range locks, as in InnoDB.
+	mustExec(t, t1, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+	mustExec(t, t1, "BEGIN")
+	rows(t, t1, "SELECT id FROM customer WHERE city = 'Delft' FOR UPDATE")
+	mustExec(t, t2, "INSERT INTO customer (id, name, city) VALUES (84, 'Free', 'Delft')")
+	mustExec(t, t1, "COMMIT")
+
+	// Lock wait timeout: the statement fails, the transaction goes on.
+	mustExec(t, t1, "BEGIN")
+	rows(t, t1, "SELECT id FROM customer WHERE city = 'Gouda' FOR UPDATE")
+	mustExec(t, t2, "SET SESSION innodb_lock_wait_timeout = 1")
+	mustExec(t, t2, "BEGIN")
+	mustExec(t, t2, "INSERT INTO customer (id, name, city) VALUES (85, 'Before', 'Leiden')")
+	_, err := t2.ExecContext(ctx, "INSERT INTO customer (id, name, city) VALUES (86, 'Waits', 'Gouda')")
+	expectErr(t, err, 1205)
+	mustExec(t, t2, "COMMIT")
+	expect(t, rows(t, t2, "SELECT id FROM customer WHERE id IN (85, 86)"), "85")
+	mustExec(t, t1, "COMMIT")
+
+	// Two range holders inserting into each other's ranges: a deadlock.
+	mustExec(t, t1, "BEGIN")
+	mustExec(t, t2, "BEGIN")
+	rows(t, t1, "SELECT id FROM customer WHERE city = 'Ede' FOR UPDATE")
+	rows(t, t2, "SELECT id FROM customer WHERE city = 'Oss' FOR UPDATE")
+	w1 := run(t1, "INSERT INTO customer (id, name, city) VALUES (90, 'x', 'Oss')")
+	time.Sleep(200 * time.Millisecond)
+	_, err2 := t2.ExecContext(ctx, "INSERT INTO customer (id, name, city) VALUES (91, 'y', 'Ede')")
+	expectErr(t, err2, 1213) // the second waiter closes the cycle
+	if err := <-w1; err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, t1, "COMMIT")
+}
