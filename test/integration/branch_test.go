@@ -484,7 +484,7 @@ func TestUnsupportedIsExplicit(t *testing.T) {
 		"ALTER TABLE orders ADD CONSTRAINT fk FOREIGN KEY (customer_id) REFERENCES customer (id)",
 		"ALTER TABLE customer ADD COLUMN branch_id INT",
 		"DROP TABLE orders",
-		"LOCK TABLES customer WRITE",
+		"LOCK TABLES customer WRITE, audit_log READ",
 		"INSERT INTO customer (id, name, city) VALUES (CHAR_LENGTH(name), 'x', 'y')",
 	} {
 		_, err := a.ExecContext(ctx, q)
@@ -1716,4 +1716,74 @@ func TestPrimaryKeyUpdates(t *testing.T) {
 	expect(t, rows(t, a, "SELECT cat_id, COUNT(*) FROM item GROUP BY cat_id ORDER BY cat_id"), "12|1", "17|2")
 	mustExec(t, a, "UPDATE cat SET id = CASE id WHEN 12 THEN 17 ELSE 12 END") // swap
 	expect(t, rows(t, a, "SELECT cat_id, COUNT(*) FROM item GROUP BY cat_id ORDER BY cat_id"), "12|2", "17|1")
+}
+
+func TestLockTables(t *testing.T) {
+	e := newEnv(t, "bm_locktables", defaultOpts(), shopSchema, "customer", "orders")
+	ctx := context.Background()
+	integ := e.conn(t, "")
+	mustExec(t, integ, "BRANCH CREATE A")
+	mustExec(t, integ, "BRANCH CREATE B")
+	a, a2, a3, b := e.conn(t, "A"), e.conn(t, "A"), e.conn(t, "A"), e.conn(t, "B")
+	run := func(c *sql.Conn, q string) chan error {
+		ch := make(chan error, 1)
+		go func() {
+			_, err := c.ExecContext(ctx, q)
+			ch <- err
+		}()
+		return ch
+	}
+	waits := func(ch chan error) bool {
+		select {
+		case err := <-ch:
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			return false
+		case <-time.After(600 * time.Millisecond):
+			return true
+		}
+	}
+
+	mustExec(t, a, "LOCK TABLES customer WRITE, orders READ")
+	mustExec(t, a, "INSERT INTO customer (id, name, city) VALUES (60, 'Locked', 'Delft')")
+	expect(t, rows(t, a, "SELECT name FROM customer WHERE id = 60"), "Locked")
+	_, err := a.ExecContext(ctx, "UPDATE orders SET amount = 0")
+	expectErr(t, err, 1099)
+	mustExec(t, e.backend, "CREATE TABLE plain_t (id INT PRIMARY KEY)")
+	mustExec(t, integ, "BRANCH MANAGE plain_t")
+	_, err = a.ExecContext(ctx, "SELECT * FROM plain_t")
+	expectErr(t, err, 1100)
+	// Other sessions' writes to the locked tables in the branch wait...
+	w := run(a2, "UPDATE customer SET city = 'X' WHERE id = 1")
+	mustExec(t, a3, "LOCK TABLES orders READ") // ...a READ lock next to a READ lock doesn't
+	if !waits(w) {
+		t.Fatal("write to a WRITE-locked table did not wait")
+	}
+	// ...other branches don't.
+	mustExec(t, b, "UPDATE customer SET city = 'B' WHERE id = 1")
+	// COMMIT keeps the table locks.
+	mustExec(t, a, "COMMIT")
+	if !waits(w) {
+		t.Fatal("write went through after COMMIT under LOCK TABLES")
+	}
+	mustExec(t, a, "UNLOCK TABLES")
+	if err := <-w; err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, a3, "UNLOCK TABLES")
+	expect(t, rows(t, a2, "SELECT city FROM customer WHERE id IN (1, 60) ORDER BY id"), "X", "Delft")
+	expect(t, rows(t, integ, "SELECT COUNT(*) FROM customer"), "5")
+
+	// Two WRITE locks exclude each other.
+	mustExec(t, a, "LOCK TABLES customer WRITE")
+	l := run(a2, "LOCK TABLES customer WRITE")
+	if !waits(l) {
+		t.Fatal("second WRITE lock did not wait")
+	}
+	mustExec(t, a, "UNLOCK TABLES")
+	if err := <-l; err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, a2, "UNLOCK TABLES")
 }

@@ -63,10 +63,11 @@ type Session struct {
 	txIso   string // level of the open transaction
 	snapRev int64  // pinned snapshot revision of the own branch, -1 = none
 
-	lockWaitTimeout int64           // @@innodb_lock_wait_timeout, for predicate-lock waits
-	serialLocked    map[string]bool // SERIALIZABLE: tables range-locked by this transaction
-	writeDepth      int             // nesting of writeTx (statements built from others)
-	ignoreErrs      bool            // running UPDATE/DELETE IGNORE
+	lockWaitTimeout int64             // @@innodb_lock_wait_timeout, for predicate-lock waits
+	serialLocked    map[string]bool   // SERIALIZABLE: tables range-locked by this transaction
+	writeDepth      int               // nesting of writeTx (statements built from others)
+	ignoreErrs      bool              // running UPDATE/DELETE IGNORE
+	tableLocks      map[string]string // LOCK TABLES in effect: table -> READ/WRITE
 
 	// Warnings of the user's statement when the proxy ran statements of its
 	// own after it (COMMIT, checks, ALTER for auto-manage): MySQL's
@@ -182,6 +183,10 @@ func (s *Session) init(c *server.Conn) error {
 func (s *Session) close() {
 	s.p.preds.release(s)
 	if s.be != nil {
+		if s.inTx && s.tableLocks != nil && s.autocommit {
+			// Under LOCK TABLES with autocommit MySQL had committed each statement.
+			_, _ = s.commitTx()
+		}
 		if s.inTx {
 			_, _ = s.be.Execute("ROLLBACK")
 		}
@@ -474,6 +479,19 @@ func (s *Session) handle(sql string, args []any, binary bool) (r *mysql.Result, 
 			break
 		}
 	}
+	// Under LOCK TABLES a transaction always holds the table locks, also
+	// after COMMIT, ROLLBACK or a statement that commits implicitly.
+	if s.tableLocks != nil && !s.inTx && !s.broken {
+		if lerr := s.relockTables(s.ctx()); lerr != nil {
+			s.tableLocks = nil
+			if s.inTx {
+				_, _ = s.rollbackTx()
+			}
+			if err == nil {
+				r, err = nil, lerr
+			}
+		}
+	}
 	if !s.keepWarnings {
 		s.lastWarnings = s.pendingWarnings
 		if err != nil {
@@ -543,7 +561,25 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 	if err := s.prepareViewDML(x, st); err != nil {
 		return nil, err
 	}
+	if err := s.checkTableLocks(x, st); err != nil {
+		return nil, err
+	}
 	switch n := st.(type) {
+	case *ast.LockTablesStmt:
+		for _, tl := range n.TableLocks {
+			if x.ManagedTable(tl.Table) != nil {
+				if s.tableLocks != nil {
+					if _, err := s.doUnlockTables(); err != nil {
+						return nil, err
+					}
+				}
+				return s.doLockTables(x, n)
+			}
+		}
+	case *ast.UnlockTablesStmt:
+		if s.tableLocks != nil {
+			return s.doUnlockTables()
+		}
 	case *ast.SelectStmt, *ast.SetOprStmt:
 		if err := s.implicitBegin(); err != nil {
 			return nil, err
@@ -645,6 +681,7 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 		if n.AsOf != nil || n.CausalConsistencyOnly {
 			return nil, rewrite.Unsupported("this START TRANSACTION variant")
 		}
+		s.tableLocks = nil // BEGIN releases table locks
 		if s.inTx {
 			if _, err := s.commitTx(); err != nil { // BEGIN implicitly commits
 				return nil, err
