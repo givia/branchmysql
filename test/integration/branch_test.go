@@ -472,8 +472,6 @@ func TestUnsupportedIsExplicit(t *testing.T) {
 	a := e.conn(t, "")
 	ctx := context.Background()
 	for _, q := range []string{
-		"REPLACE INTO customer VALUES (1, 'x', 'y')",
-		"INSERT INTO customer VALUES (1, 'x', 'y') ON DUPLICATE KEY UPDATE name = 'z'",
 		"UPDATE customer SET id = 99 WHERE id = 1",
 		"UPDATE customer c JOIN orders o ON o.customer_id = c.id SET c.city = 'x'",
 		"DELETE c FROM customer c JOIN orders o ON o.customer_id = c.id",
@@ -485,8 +483,8 @@ func TestUnsupportedIsExplicit(t *testing.T) {
 		"DROP TABLE orders",
 		"CREATE VIEW v_customer AS SELECT * FROM customer",
 		"LOCK TABLES customer WRITE",
-		"INSERT INTO customer (id, name, city) SELECT id + 100, name, city FROM customer",
-		"INSERT INTO customer (id, name, city) VALUES (RAND() * 1000, 'x', 'y')",
+		"INSERT INTO customer VALUES (1, 'x', 'y') ON DUPLICATE KEY UPDATE id = 5",
+		"INSERT INTO customer (id, name, city) VALUES (CHAR_LENGTH(name), 'x', 'y')",
 	} {
 		_, err := a.ExecContext(ctx, q)
 		expectErr(t, err, 1235)
@@ -728,9 +726,11 @@ func TestLogicalUnique(t *testing.T) {
 	mustExec(t, a, "COMMIT")
 	expect(t, rows(t, a, "SELECT COUNT(*) FROM account WHERE tenant = 7"), "1")
 
-	// INSERT IGNORE that would violate a unique key is refused explicitly.
-	_, err := a.ExecContext(ctx, "INSERT IGNORE INTO account (email, tenant, code) VALUES ('tx1@x.com', 8, 'I')")
-	expectErr(t, err, 1235)
+	// INSERT IGNORE skips a row that would violate a unique key.
+	r := mustExec(t, a, "INSERT IGNORE INTO account (email, tenant, code) VALUES ('tx1@x.com', 8, 'I')")
+	if n, _ := r.RowsAffected(); n != 0 {
+		t.Fatalf("INSERT IGNORE affected %d", n)
+	}
 
 	// Concurrent inserts of the same value in one branch: exactly one wins.
 	var ok, dups int
@@ -893,4 +893,68 @@ func TestForeignKeys(t *testing.T) {
 	}
 	mustExec(t, t2, "COMMIT")
 	expectErr(t, <-done, 1452)
+}
+
+func TestUpserts(t *testing.T) {
+	e := newEnv(t, "bm_upsert", defaultOpts(), []string{
+		`CREATE TABLE account (
+			id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+			email VARCHAR(50) NOT NULL,
+			visits INT NOT NULL DEFAULT 0,
+			UNIQUE KEY email_uq (email))`,
+		`INSERT INTO account VALUES (1, 'ann@x.com', 5), (2, 'bob@x.com', 1)`,
+		`CREATE TABLE plain_copy (id INT PRIMARY KEY, email VARCHAR(50), visits INT)`,
+	}, "account")
+	ctx := context.Background()
+	integ := e.conn(t, "")
+	mustExec(t, integ, "BRANCH CREATE A")
+	a := e.conn(t, "A")
+	affected := func(q string, want int64) {
+		t.Helper()
+		r := mustExec(t, a, q)
+		if n, _ := r.RowsAffected(); n != want {
+			t.Fatalf("%s: affected %d, want %d", q, n, want)
+		}
+	}
+
+	// ON DUPLICATE KEY UPDATE on the primary key of an inherited row: 2 = updated.
+	affected("INSERT INTO account (id, email, visits) VALUES (1, 'ann@x.com', 0) ON DUPLICATE KEY UPDATE visits = visits + 1", 2)
+	// ...on a UNIQUE key (auto-increment id omitted), with VALUES().
+	affected("INSERT INTO account (email, visits) VALUES ('BOB@x.com', 10) ON DUPLICATE KEY UPDATE visits = visits + VALUES(visits)", 2)
+	// No change: 0. New row: 1, with a generated id.
+	affected("INSERT INTO account (id, email, visits) VALUES (1, 'ann@x.com', 0) ON DUPLICATE KEY UPDATE visits = visits", 0)
+	r := mustExec(t, a, "INSERT INTO account (email) VALUES ('cy@x.com') ON DUPLICATE KEY UPDATE visits = 99")
+	if id, _ := r.LastInsertId(); id < 3 {
+		t.Fatalf("generated id %d", id)
+	}
+	expect(t, rows(t, a, "SELECT email, visits FROM account ORDER BY email"), "ann@x.com|6", "bob@x.com|11", "cy@x.com|0")
+	expect(t, rows(t, integ, "SELECT email, visits FROM account ORDER BY email"), "ann@x.com|5", "bob@x.com|1")
+
+	// REPLACE: deletes every conflicting row (PK and UNIQUE), then inserts.
+	affected("REPLACE INTO account (id, email, visits) VALUES (1, 'bob@x.com', 7)", 3) // deletes 1 and bob's row
+	expect(t, rows(t, a, "SELECT id, email, visits FROM account WHERE email IN ('ann@x.com', 'bob@x.com')"), "1|bob@x.com|7")
+	affected("REPLACE INTO account (id, email, visits) VALUES (40, 'new@x.com', 1)", 1)
+	affected("REPLACE INTO account (id, email, visits) VALUES (41, 'x41', 1), (41, 'x41b', 2)", 3)
+	expect(t, rows(t, a, "SELECT email FROM account WHERE id = 41"), "x41b")
+
+	// INSERT IGNORE skips rows that conflict on the PK or a UNIQUE key.
+	affected("INSERT IGNORE INTO account (id, email) VALUES (1, 'other'), (50, 'new@x.com'), (51, 'fresh@x.com')", 1)
+
+	// Plain INSERT still reports both kinds of duplicates.
+	_, err := a.ExecContext(ctx, "INSERT INTO account (email) VALUES ('NEW@x.com')")
+	expectErr(t, err, 1062)
+
+	// Non-literal keys are evaluated once; INSERT ... SELECT with explicit keys works.
+	mustExec(t, a, "INSERT INTO account (id, email) VALUES (100 + 5, CONCAT('calc', '@x.com'))")
+	expect(t, rows(t, a, "SELECT email FROM account WHERE id = 105"), "calc@x.com")
+	mustExec(t, e.backend, "INSERT INTO plain_copy VALUES (200, 'p1@x.com', 3), (201, 'p2@x.com', 4)")
+	mustExec(t, a, "INSERT INTO account (id, email, visits) SELECT id, email, visits FROM plain_copy")
+	_, err = a.ExecContext(ctx, "INSERT INTO account (id, email, visits) SELECT id, email, visits FROM plain_copy")
+	expectErr(t, err, 1062)
+	affected("INSERT INTO account (id, email, visits) SELECT id, email, 9 FROM plain_copy ON DUPLICATE KEY UPDATE visits = VALUES(visits)", 4)
+	expect(t, rows(t, a, "SELECT id, visits FROM account WHERE id >= 200 ORDER BY id"), "200|9", "201|9")
+	// From a branched table into itself.
+	mustExec(t, a, "INSERT INTO account (id, email, visits) SELECT id + 1000, CONCAT('copy-', email), visits FROM account WHERE id = 1")
+	expect(t, rows(t, a, "SELECT email FROM account WHERE id = 1001"), "copy-bob@x.com")
+	expect(t, rows(t, integ, "SELECT COUNT(*) FROM account"), "2")
 }

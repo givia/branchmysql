@@ -585,96 +585,195 @@ func canonicalKey(v any, k catalog.KeyKind) (string, error) {
 }
 
 func (s *Session) doInsert(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table) (*mysql.Result, error) {
-	if n.IsReplace {
-		return nil, rewrite.Unsupported("REPLACE on branched tables")
-	}
-	if len(n.OnDuplicate) > 0 {
-		return nil, rewrite.Unsupported("INSERT ... ON DUPLICATE KEY UPDATE on branched tables")
-	}
 	if len(n.PartitionNames) > 0 {
 		return nil, rewrite.Unsupported("PARTITION selection on branched tables")
 	}
-	cols := []string{}
 	for _, c := range n.Columns {
 		if catalog.IsMetaColumn(c.Name.O) {
 			return nil, mysql.NewError(mysql.ER_BAD_FIELD_ERROR, fmt.Sprintf("Unknown column '%s' in 'field list'", c.Name.O))
 		}
-		cols = append(cols, c.Name.O)
 	}
-	// INSERT INTO t () VALUES (), ...: no columns, every column defaulted.
-	allDefaults := len(n.Columns) == 0 && len(n.Lists) > 0 && n.Select == nil
-	for _, row := range n.Lists {
-		allDefaults = allDefaults && len(row) == 0
-	}
-	if len(cols) == 0 && !allDefaults {
-		cols = append(cols, t.Columns...)
-	}
-	pkIdx := make([]int, len(t.PK))
-	for i, p := range t.PK {
-		pkIdx[i] = -1
-		for j, c := range cols {
-			if strings.EqualFold(c, p) {
-				pkIdx[i] = j
+	for _, a := range n.OnDuplicate {
+		if catalog.IsMetaColumn(a.Column.Name.O) {
+			return nil, mysql.NewError(mysql.ER_BAD_FIELD_ERROR, fmt.Sprintf("Unknown column '%s' in 'field list'", a.Column.Name.O))
+		}
+		if t.PKIndex(a.Column.Name.O) >= 0 {
+			return nil, rewrite.Unsupported("ON DUPLICATE KEY UPDATE of primary key columns of branched tables")
+		}
+		if err := checkNoMetaRefs(a.Expr, t.Name); err != nil {
+			return nil, err
+		}
+		for _, ref := range s.p.cat.Children(t.Name) {
+			for _, c := range ref.FK.ParentCols {
+				if strings.EqualFold(c, a.Column.Name.O) && s.fkChecks {
+					return nil, rewrite.Unsupported("updating columns of a branched table that a foreign key references")
+				}
 			}
 		}
 	}
+	upsert := len(n.OnDuplicate) > 0
+	// Fast path: INSERT ... SELECT that generates every key (AUTO_INCREMENT
+	// column omitted) needs no per-row key handling.
+	if n.Select != nil && !upsert && !n.IsReplace && t.AutoInc != "" && len(t.PK) == 1 && strings.EqualFold(t.PK[0], t.AutoInc) && len(n.Columns) > 0 {
+		omitted := true
+		for _, c := range n.Columns {
+			if strings.EqualFold(c.Name.O, t.AutoInc) {
+				omitted = false
+			}
+		}
+		if omitted {
+			return s.insertSelectAuto(x, n, t)
+		}
+	}
+	return s.writeTx(func() (*mysql.Result, error) { return s.insertRows(x, n, t) })
+}
+
+func (s *Session) insertSelectAuto(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table) (*mysql.Result, error) {
 	ignore := ""
 	if n.IgnoreErr {
 		ignore = "IGNORE "
 	}
-	metaCols := []*ast.ColumnName{{Name: ast.NewCIStr(catalog.ColBranch)}, {Name: ast.NewCIStr(catalog.ColRevision)}, {Name: ast.NewCIStr(catalog.ColDeleted)}}
+	return s.writeTx(func() (*mysql.Result, error) {
+		if _, err := x.Rewrite(n.Select); err != nil {
+			return nil, err
+		}
+		src, err := x.Restore(n.Select)
+		if err != nil {
+			return nil, err
+		}
+		var qc []string
+		for _, c := range n.Columns {
+			qc = append(qc, q(c.Name.O))
+		}
+		sql := fmt.Sprintf("INSERT %sINTO %s (%s, %s, %s, %s) SELECT `_bm_src`.*, %d, %d, 0 FROM (%s) AS `_bm_src`",
+			ignore, q(t.Name), strings.Join(qc, ", "), q(catalog.ColBranch), q(catalog.ColRevision), q(catalog.ColDeleted),
+			s.branch.ID, s.txTemp, src)
+		s.txWrites[t.Name] = t
+		r, err := s.execMain(sql, false)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.checkUniques(x, t, t.Uniques, n.IgnoreErr); err != nil {
+			return nil, err
+		}
+		return r, s.checkChildFKs(x, t, t.FKs)
+	})
+}
 
+// evalExpr evaluates a constant expression once (UUID(), NOW(), ? + 1, a
+// scalar subquery over branched tables...) and returns it as a literal.
+func (s *Session) evalExpr(x *rewrite.Ctx, e ast.ExprNode) (ast.ExprNode, error) {
+	bad := false
+	e.Accept(&colVisitor{fn: func(*ast.ColumnName) { bad = true }})
+	if bad {
+		return nil, rewrite.Unsupported("primary key values computed from other columns in INSERT into branched tables")
+	}
+	txt, err := x.Restore(e)
+	if err != nil {
+		return nil, err
+	}
+	st, err := x.ParseOne("SELECT " + txt)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := x.Rewrite(st); err != nil {
+		return nil, err
+	}
+	out, err := x.Restore(st)
+	if err != nil {
+		return nil, err
+	}
+	r, err := s.exec(out, false)
+	if err != nil {
+		return nil, err
+	}
+	if null, _ := r.IsNull(0, 0); null {
+		return ast.NewValueExpr(nil, "", ""), nil
+	}
+	v, _ := r.GetString(0, 0)
+	return ast.NewValueExpr(v, "", ""), nil
+}
+
+// materializeSelect runs the (rewritten) SELECT of an INSERT ... SELECT and
+// turns its rows into a VALUES list, so they take the per-row key path.
+func (s *Session) materializeSelect(x *rewrite.Ctx, n *ast.InsertStmt) error {
+	if _, err := x.Rewrite(n.Select); err != nil {
+		return err
+	}
+	src, err := x.Restore(n.Select)
+	if err != nil {
+		return err
+	}
+	r, err := s.exec(src, false)
+	if err != nil {
+		return err
+	}
+	n.Lists = nil
+	for i := 0; i < r.RowNumber(); i++ {
+		var row []ast.ExprNode
+		for j := 0; j < r.ColumnNumber(); j++ {
+			if null, _ := r.IsNull(i, j); null {
+				row = append(row, ast.NewValueExpr(nil, "", ""))
+				continue
+			}
+			v, _ := r.GetString(i, j)
+			row = append(row, ast.NewValueExpr(v, "", ""))
+		}
+		n.Lists = append(n.Lists, row)
+	}
+	n.Select = nil
+	return nil
+}
+
+// insertRows is the general INSERT / INSERT IGNORE / INSERT ... ON DUPLICATE
+// KEY UPDATE / REPLACE path, run inside writeTx.
+func (s *Session) insertRows(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table) (*mysql.Result, error) {
+	upsert := len(n.OnDuplicate) > 0
 	if n.Select != nil {
-		for i, p := range t.PK {
-			if pkIdx[i] >= 0 || !strings.EqualFold(p, t.AutoInc) {
-				return nil, rewrite.Unsupported("INSERT ... SELECT into branched tables unless the primary key is an omitted AUTO_INCREMENT column")
+		if err := s.materializeSelect(x, n); err != nil {
+			return nil, err
+		}
+		if len(n.Lists) == 0 {
+			return &mysql.Result{}, nil
+		}
+	}
+	// INSERT INTO t () VALUES (), ...: no columns, every column defaulted.
+	allDefaults := len(n.Columns) == 0 && len(n.Lists) > 0
+	for _, row := range n.Lists {
+		allDefaults = allDefaults && len(row) == 0
+	}
+	if len(n.Columns) == 0 && !allDefaults {
+		for _, c := range t.Columns {
+			n.Columns = append(n.Columns, &ast.ColumnName{Name: ast.NewCIStr(c)})
+		}
+	}
+	colIdx := func(name string) int {
+		for j, c := range n.Columns {
+			if strings.EqualFold(c.Name.O, name) {
+				return j
 			}
 		}
-		return s.writeTx(func() (*mysql.Result, error) {
-			if _, err := x.Rewrite(n.Select); err != nil {
-				return nil, err
-			}
-			src, err := x.Restore(n.Select)
-			if err != nil {
-				return nil, err
-			}
-			var qc []string
-			for _, c := range cols {
-				qc = append(qc, q(c))
-			}
-			sql := fmt.Sprintf("INSERT %sINTO %s (%s, %s, %s, %s) SELECT `_bm_src`.*, %d, %d, 0 FROM (%s) AS `_bm_src`",
-				ignore, q(t.Name), strings.Join(qc, ", "), q(catalog.ColBranch), q(catalog.ColRevision), q(catalog.ColDeleted),
-				s.branch.ID, s.txTemp, src)
-			s.txWrites[t.Name] = t
-			r, err := s.execMain(sql, false)
-			if err != nil {
-				return nil, err
-			}
-			if err := s.checkUniques(x, t, t.Uniques, n.IgnoreErr); err != nil {
-				return nil, err
-			}
-			return r, s.checkChildFKs(x, t, t.FKs)
-		})
+		return -1
 	}
-
-	rowKeys := make([]key, len(n.Lists))
 	for r, row := range n.Lists {
-		if len(row) != len(cols) {
+		if len(row) != len(n.Columns) {
 			return nil, mysql.NewDefaultError(mysql.ER_WRONG_VALUE_COUNT_ON_ROW, r+1)
 		}
+	}
+
+	// 1. primary key of each row (nil: generated by AUTO_INCREMENT)
+	rowKey := func(row []ast.ExprNode) (key, error) {
 		k := key{}
 		for i, p := range t.PK {
-			idx := pkIdx[i]
+			idx := colIdx(p)
 			var e ast.ExprNode
 			if idx >= 0 {
 				e = row[idx]
 			}
 			if strings.EqualFold(p, t.AutoInc) && (e == nil || isAutoValue(e)) {
-				k = nil
-				break
+				return nil, nil
 			}
 			if _, isDefault := e.(*ast.DefaultExpr); e == nil || isDefault {
-				// The column's literal default is the key MySQL will store.
 				if i >= len(t.PKDefault) || t.PKDefault[i] == nil {
 					return nil, rewrite.Unsupported(fmt.Sprintf("omitting primary key column '%s' (no literal default) in INSERT into a branched table", p))
 				}
@@ -685,103 +784,262 @@ func (s *Session) doInsert(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table) 
 				k = append(k, cs)
 				continue
 			}
-			v, ok := rewrite.ConstValue(e)
-			if !ok {
-				return nil, rewrite.Unsupported("non-literal primary key values in INSERT into branched tables")
+			if !rewrite.IsConst(e) {
+				lit, err := s.evalExpr(x, e)
+				if err != nil {
+					return nil, err
+				}
+				row[idx] = lit
+				e = lit
+			}
+			v, _ := rewrite.ConstValue(e)
+			if v == nil {
+				return nil, mysql.NewError(1048, fmt.Sprintf("Column '%s' cannot be null", p))
 			}
 			cs, err := canonicalKey(v, t.PKKind[i])
 			if err != nil {
-				return nil, rewrite.Unsupported(fmt.Sprintf("primary key literal %v for column '%s'", v, p))
+				return nil, rewrite.Unsupported(fmt.Sprintf("primary key value %v for column '%s'", v, p))
 			}
 			k = append(k, cs)
 		}
-		rowKeys[r] = k
+		return k, nil
 	}
-
-	return s.writeTx(func() (*mysql.Result, error) {
-		keep := make([]bool, len(n.Lists))
-		seen := map[string]bool{}
-		var keyed []key
-		for r, k := range rowKeys {
-			keep[r] = true
-			if k == nil {
-				continue
+	// uniqueMatch: the visible row (other than pk) holding row's value of u.
+	uniqueMatch := func(u *catalog.UniqueKey, row []ast.ExprNode) (key, error) {
+		var conds []string
+		for _, c := range u.Cols {
+			idx := colIdx(c)
+			if idx < 0 {
+				return nil, nil // defaulted: not checked up front
 			}
-			lk := string(lockKey(k))
-			if seen[lk] {
-				if !n.IgnoreErr {
-					return nil, dupError(t, k)
-				}
-				keep[r] = false
-				continue
+			e := row[idx]
+			if v, ok := rewrite.ConstValue(e); ok && v == nil {
+				return nil, nil // NULL never conflicts
 			}
-			seen[lk] = true
-			keyed = append(keyed, k)
-		}
-		if len(keyed) > 0 {
-			if err := s.lockKeys(t, keyed); err != nil {
-				return nil, err
+			if _, isDefault := e.(*ast.DefaultExpr); isDefault {
+				return nil, nil
 			}
-			// Visible (not deleted) rows anywhere in the chain are duplicates.
-			existing, err := s.candidates(x, t, "_bm_e", " WHERE "+s.inList(t, "_bm_e", keyed), "", "")
+			txt, err := x.Restore(e)
 			if err != nil {
 				return nil, err
 			}
-			exists := map[string]bool{}
-			for _, k := range existing {
-				exists[string(lockKey(k))] = true
+			conds = append(conds, fmt.Sprintf("`_bm_u`.%s = (%s)", q(c), txt))
+		}
+		keys, err := s.candidates(x, t, "_bm_u", " WHERE "+strings.Join(conds, " AND "), "", " LIMIT 1")
+		if err != nil || len(keys) == 0 {
+			return nil, err
+		}
+		return keys[0], nil
+	}
+
+	keys := make([]key, len(n.Lists))
+	for r, row := range n.Lists {
+		k, err := rowKey(row)
+		if err != nil {
+			return nil, err
+		}
+		keys[r] = k
+	}
+
+	// 2. what each row conflicts with: its key, then each UNIQUE key in order
+	var lockSet []key
+	for _, k := range keys {
+		if k != nil {
+			lockSet = append(lockSet, k)
+		}
+	}
+	if err := s.lockKeys(t, lockSet); err != nil {
+		return nil, err
+	}
+	visible := map[string]bool{}
+	if len(lockSet) > 0 {
+		existing, err := s.candidates(x, t, "_bm_e", " WHERE "+s.inList(t, "_bm_e", lockSet), "", "")
+		if err != nil {
+			return nil, err
+		}
+		for _, k := range existing {
+			visible[string(lockKey(k))] = true
+		}
+	}
+	keep := make([]bool, len(n.Lists))
+	var updateKeys, replaceKeys []key
+	seen := map[string]bool{}
+	replaced := map[string]int{}
+	var deleted uint64
+	for r, row := range n.Lists {
+		keep[r] = true
+		k := keys[r]
+		if n.IsReplace && k != nil {
+			// The same key twice in one REPLACE: MySQL deletes the first new
+			// row again (1 insert + 1 delete) and inserts the second.
+			if prev, ok := replaced[string(lockKey(k))]; ok {
+				keep[prev] = false
+				deleted += 2
 			}
-			for r, k := range rowKeys {
-				if k != nil && keep[r] && exists[string(lockKey(k))] {
-					if !n.IgnoreErr {
-						return nil, dupError(t, k)
-					}
-					keep[r] = false
+			replaced[string(lockKey(k))] = r
+		}
+		var conflicts []key
+		if k != nil && visible[string(lockKey(k))] {
+			conflicts = append(conflicts, k)
+		}
+		if upsert || n.IsReplace || n.IgnoreErr {
+			for _, u := range t.Uniques {
+				if upsert && len(conflicts) > 0 {
+					break // MySQL updates the first conflicting row
+				}
+				m, err := uniqueMatch(u, row)
+				if err != nil {
+					return nil, err
+				}
+				if m != nil && (k == nil || string(lockKey(m)) != string(lockKey(k))) {
+					conflicts = append(conflicts, m)
 				}
 			}
-			// Our own uncommitted tombstones for these keys would collide
-			// physically; they are superseded by the new rows.
-			if _, err := s.exec(fmt.Sprintf("DELETE FROM %s WHERE %s = %d AND %s = %d AND %s",
-				q(t.Name), q(catalog.ColBranch), s.branch.ID, q(catalog.ColRevision), s.txTemp, s.inList(t, "", keyed)), false); err != nil {
-				return nil, err
+		}
+		if k != nil && !upsert && !n.IsReplace {
+			if seen[string(lockKey(k))] {
+				conflicts = append(conflicts, k) // same key twice in one statement
 			}
+			seen[string(lockKey(k))] = true
 		}
-		var lists [][]ast.ExprNode
-		for r, row := range n.Lists {
-			if !keep[r] {
-				continue
+		switch {
+		case len(conflicts) == 0:
+		case upsert:
+			target := conflicts[0]
+			if k == nil || string(lockKey(target)) != string(lockKey(k)) {
+				// Conflict on a UNIQUE key: aim the row at that row's key, so
+				// the native ON DUPLICATE KEY UPDATE fires on it.
+				for i, p := range t.PK {
+					idx := colIdx(p)
+					if idx < 0 {
+						n.Columns = append(n.Columns, &ast.ColumnName{Name: ast.NewCIStr(p)})
+						for rr := range n.Lists {
+							n.Lists[rr] = append(n.Lists[rr], ast.NewValueExpr(nil, "", ""))
+						}
+						idx = len(n.Columns) - 1
+						row = n.Lists[r]
+					}
+					row[idx] = ast.NewValueExpr(target[i], "", "")
+				}
+				keys[r] = target
 			}
-			row = append(row, ast.NewValueExpr(s.branch.ID, "", ""), ast.NewValueExpr(s.txTemp, "", ""), ast.NewValueExpr(int64(0), "", ""))
-			lists = append(lists, row)
-		}
-		if len(lists) == 0 {
-			return &mysql.Result{}, nil
-		}
-		if len(n.Columns) == 0 && !allDefaults {
-			for _, c := range t.Columns {
-				n.Columns = append(n.Columns, &ast.ColumnName{Name: ast.NewCIStr(c)})
+			updateKeys = append(updateKeys, target)
+		case n.IsReplace:
+			replaceKeys = append(replaceKeys, conflicts...)
+		case n.IgnoreErr:
+			keep[r] = false
+		default:
+			if string(lockKey(conflicts[0])) == string(lockKey(keys[r])) || keys[r] == nil {
+				return nil, dupError(t, conflicts[0])
 			}
+			return nil, s.uniqueDupError(x, t, row, colIdx)
 		}
-		n.Columns = append(n.Columns, metaCols...)
-		n.Lists = lists
-		n.Setlist = false
-		if _, err := x.Rewrite(n); err != nil {
+	}
+	var extra []key
+	extra = append(extra, updateKeys...)
+	extra = append(extra, replaceKeys...)
+	if err := s.lockKeys(t, extra); err != nil {
+		return nil, err
+	}
+	s.txWrites[t.Name] = t
+
+	// 3. REPLACE: tombstone every conflicting row first (that is a DELETE:
+	// foreign keys referencing them are checked).
+	if len(replaceKeys) > 0 {
+		alias := t.Name
+		if err := s.copyUp(x, t, alias, replaceKeys, ""); err != nil {
 			return nil, err
 		}
-		out, err := x.Restore(n)
+		r, err := s.nativeOnOwnRows(x, t, alias, "", fmt.Sprintf("%s.%s = 1", q(alias), q(catalog.ColDeleted)), replaceKeys, "", "", "")
 		if err != nil {
 			return nil, err
 		}
-		s.txWrites[t.Name] = t
-		r, err := s.execMain(out, false)
-		if err != nil {
+		deleted += r.AffectedRows
+		if err := s.checkParentFKs(x, t); err != nil {
 			return nil, err
 		}
-		if err := s.checkUniques(x, t, t.Uniques, n.IgnoreErr); err != nil {
+	}
+	// ON DUPLICATE KEY UPDATE: the rows to update become our own rows, so
+	// MySQL's native upsert finds and updates them.
+	if len(updateKeys) > 0 {
+		if err := s.copyUp(x, t, t.Name, updateKeys, ""); err != nil {
 			return nil, err
 		}
-		return r, s.checkChildFKs(x, t, t.FKs)
-	})
+	}
+	// Our own uncommitted tombstones for the inserted keys would collide
+	// physically; the new rows supersede them.
+	var keyed []key
+	for r, k := range keys {
+		if k != nil && keep[r] {
+			keyed = append(keyed, k)
+		}
+	}
+	if len(keyed) > 0 {
+		if _, err := s.exec(fmt.Sprintf("DELETE FROM %s WHERE %s = %d AND %s = %d AND %s = 1 AND %s",
+			q(t.Name), q(catalog.ColBranch), s.branch.ID, q(catalog.ColRevision), s.txTemp, q(catalog.ColDeleted), s.inList(t, "", keyed)), false); err != nil {
+			return nil, err
+		}
+	}
+
+	// 4. the INSERT itself, natively
+	var lists [][]ast.ExprNode
+	for r, row := range n.Lists {
+		if !keep[r] {
+			continue
+		}
+		lists = append(lists, append(row, ast.NewValueExpr(s.branch.ID, "", ""), ast.NewValueExpr(s.txTemp, "", ""), ast.NewValueExpr(int64(0), "", "")))
+	}
+	if len(lists) == 0 {
+		return &mysql.Result{AffectedRows: deleted}, nil
+	}
+	n.Columns = append(n.Columns, &ast.ColumnName{Name: ast.NewCIStr(catalog.ColBranch)},
+		&ast.ColumnName{Name: ast.NewCIStr(catalog.ColRevision)}, &ast.ColumnName{Name: ast.NewCIStr(catalog.ColDeleted)})
+	n.Lists = lists
+	n.Setlist = false
+	n.IsReplace = false
+	if _, err := x.Rewrite(n); err != nil {
+		return nil, err
+	}
+	out, err := x.Restore(n)
+	if err != nil {
+		return nil, err
+	}
+	r, err := s.execMain(out, false)
+	if err != nil {
+		return nil, err
+	}
+	r.AffectedRows += deleted
+	if err := s.checkUniques(x, t, t.Uniques, n.IgnoreErr); err != nil {
+		return nil, err
+	}
+	return r, s.checkChildFKs(x, t, t.FKs)
+}
+
+// uniqueDupError builds MySQL's duplicate-entry error for a row that
+// conflicts on a UNIQUE key.
+func (s *Session) uniqueDupError(x *rewrite.Ctx, t *catalog.Table, row []ast.ExprNode, colIdx func(string) int) error {
+	for _, u := range t.Uniques {
+		var vals []string
+		ok := true
+		for _, c := range u.Cols {
+			idx := colIdx(c)
+			if idx < 0 {
+				ok = false
+				break
+			}
+			v, isConst := rewrite.ConstValue(row[idx])
+			if !isConst {
+				ok = false
+				break
+			}
+			vals = append(vals, fmt.Sprint(v))
+		}
+		if ok {
+			return &mysql.MyError{Code: mysql.ER_DUP_ENTRY, State: "23000",
+				Message: fmt.Sprintf("Duplicate entry '%s' for key '%s.%s'", strings.Join(vals, "-"), t.Name, u.Name)}
+		}
+	}
+	return &mysql.MyError{Code: mysql.ER_DUP_ENTRY, State: "23000", Message: fmt.Sprintf("Duplicate entry for a unique key of '%s'", t.Name)}
 }
 
 // checkUniques enforces logical UNIQUE keys after the statement has written
