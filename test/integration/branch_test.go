@@ -1634,10 +1634,16 @@ func TestPrimaryKeyUpdates(t *testing.T) {
 		`CREATE TABLE child (id INT PRIMARY KEY, parent_id INT, CONSTRAINT fk_p FOREIGN KEY (parent_id) REFERENCES parent (id))`,
 		`INSERT INTO parent VALUES (1, 'p1'), (2, 'p2')`,
 		`INSERT INTO child VALUES (10, 1)`,
+		`CREATE TABLE cat (id INT PRIMARY KEY)`,
+		`CREATE TABLE item (id INT PRIMARY KEY, cat_id INT, UNIQUE KEY u_cat (cat_id, id), CONSTRAINT fk_c FOREIGN KEY (cat_id) REFERENCES cat (id) ON UPDATE CASCADE)`,
+		`CREATE TABLE tag (id INT PRIMARY KEY, cat_id INT, CONSTRAINT fk_t FOREIGN KEY (cat_id) REFERENCES cat (id) ON DELETE CASCADE ON UPDATE SET NULL)`,
+		`INSERT INTO cat VALUES (1), (2)`,
+		`INSERT INTO item VALUES (100, 1), (101, 1), (102, 2)`,
+		`INSERT INTO tag VALUES (200, 1), (201, 2)`,
 	), "customer", "orders")
 	ctx := context.Background()
 	integ := e.conn(t, "")
-	mustExec(t, integ, "BRANCH MANAGE parent child")
+	mustExec(t, integ, "BRANCH MANAGE parent child cat item tag")
 	mustExec(t, integ, "BRANCH CREATE A")
 	a := e.conn(t, "A")
 	affected := func(q string, want int64) {
@@ -1674,4 +1680,14 @@ func TestPrimaryKeyUpdates(t *testing.T) {
 	// The child side: moving a child onto a missing parent fails.
 	_, err = a.ExecContext(ctx, "UPDATE child SET id = 11, parent_id = 5 WHERE id = 10")
 	expectErr(t, err, 1452)
+
+	// ON UPDATE CASCADE / SET NULL follow the moved key, in the branch only.
+	mustExec(t, a, "UPDATE cat SET id = 7 WHERE id = 1")
+	expect(t, rows(t, a, "SELECT id, cat_id FROM item ORDER BY id"), "100|7", "101|7", "102|2")
+	expect(t, rows(t, a, "SELECT id, IFNULL(cat_id, 'null') FROM tag ORDER BY id"), "200|null", "201|2")
+	expect(t, rows(t, integ, "SELECT id, cat_id FROM item ORDER BY id"), "100|1", "101|1", "102|2")
+	mustExec(t, a, "UPDATE cat SET id = id + 10")
+	expect(t, rows(t, a, "SELECT cat_id, COUNT(*) FROM item GROUP BY cat_id ORDER BY cat_id"), "12|1", "17|2")
+	mustExec(t, a, "UPDATE cat SET id = CASE id WHEN 12 THEN 17 ELSE 12 END") // swap
+	expect(t, rows(t, a, "SELECT cat_id, COUNT(*) FROM item GROUP BY cat_id ORDER BY cat_id"), "12|2", "17|1")
 }

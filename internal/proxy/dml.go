@@ -1374,6 +1374,9 @@ func (s *Session) applyParentFKsMode(x *rewrite.Ctx, t *catalog.Table, depth int
 			match = append(match, fmt.Sprintf("`_bm_c`.%s = %s.%s", q(c), o, q(ref.FK.ParentCols[i])))
 		}
 		if keyUpdate && ref.FK.OnUpdate != "" && ref.FK.OnUpdate != "RESTRICT" {
+			if cascadableUpdate(t, ref) {
+				continue // done by cascadeKeyMoves
+			}
 			return rewrite.Unsupported(fmt.Sprintf("changing a primary key referenced by foreign key %s with ON UPDATE %s", ref.FK.Name, ref.FK.OnUpdate))
 		}
 		if ref.FK.OnDelete == "RESTRICT" || keyUpdate {
@@ -1912,7 +1915,25 @@ func (s *Session) doUpdateKeys(x *rewrite.Ctx, n *ast.UpdateStmt, t *catalog.Tab
 		if _, err := s.insertRows(x, ins, t); err != nil {
 			return nil, err
 		}
-		// 3. references to keys that moved away: ON UPDATE RESTRICT
+		// 3. references to keys that moved: ON UPDATE CASCADE / SET NULL
+		// follow the key, RESTRICT refuses
+		var moves [][2]key
+		for i := range rows {
+			nk := make(key, np)
+			for j, pcol := range t.PK {
+				for ci, c := range t.Columns {
+					if strings.EqualFold(c, pcol) {
+						nk[j], _ = r.GetString(i, np+ci)
+					}
+				}
+			}
+			if strings.Join(nk, "\x00") != strings.Join(oldKeys[i], "\x00") {
+				moves = append(moves, [2]key{oldKeys[i], nk})
+			}
+		}
+		if err := s.cascadeKeyMoves(x, t, moves); err != nil {
+			return nil, err
+		}
 		if err := s.applyParentFKsMode(x, t, 0, true); err != nil {
 			return nil, err
 		}
@@ -1949,4 +1970,82 @@ func (c *colSubst) Leave(n ast.Node) (ast.Node, bool) {
 		return n, true
 	}
 	return st.(*ast.SelectStmt).Fields.Fields[0].Expr, true
+}
+
+// cascadableUpdate: ON UPDATE CASCADE / SET NULL references to a table's
+// primary key that the proxy can follow when the key moves (the child's
+// referencing columns are not part of its own primary key).
+func cascadableUpdate(t *catalog.Table, ref catalog.ChildRef) bool {
+	if !sameSet(t.PK, ref.FK.ParentCols) {
+		return false
+	}
+	for _, c := range ref.FK.Cols {
+		if ref.Child.PKIndex(c) >= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// cascadeKeyMoves applies ON UPDATE CASCADE / SET NULL for primary keys that
+// moved from moves[i][0] to moves[i][1].
+func (s *Session) cascadeKeyMoves(x *rewrite.Ctx, t *catalog.Table, moves [][2]key) error {
+	if !s.fkChecks || len(moves) == 0 {
+		return nil
+	}
+	for _, ref := range s.p.cat.Children(t.Name) {
+		if ref.FK.OnUpdate == "" || ref.FK.OnUpdate == "RESTRICT" || !cascadableUpdate(t, ref) {
+			continue
+		}
+		child := ref.Child
+		var pk []string
+		for _, p := range child.PK {
+			pk = append(pk, "`_bm_c`."+q(p))
+		}
+		// Find every move's children first, then rewrite them: a key that
+		// moves onto another moving key (a swap) must not be followed twice.
+		type job struct {
+			keys []key
+			set  string
+		}
+		var jobs []job
+		for _, mv := range moves {
+			var match, sets []string
+			for i, c := range ref.FK.Cols {
+				j := t.PKIndex(ref.FK.ParentCols[i])
+				match = append(match, fmt.Sprintf("`_bm_c`.%s = %s", q(c), catalog.QuoteString(mv[0][j], s.noBackslash)))
+				if ref.FK.OnUpdate == "SET NULL" {
+					sets = append(sets, fmt.Sprintf("%s.%s = NULL", q(child.Name), q(c)))
+				} else {
+					sets = append(sets, fmt.Sprintf("%s.%s = %s", q(child.Name), q(c), catalog.QuoteString(mv[1][j], s.noBackslash)))
+				}
+			}
+			keys, err := s.queryKeys(x, fmt.Sprintf("SELECT %s FROM %s AS `_bm_c` WHERE %s",
+				strings.Join(pk, ", "), q(child.Name), strings.Join(match, " AND ")))
+			if err != nil {
+				return err
+			}
+			if len(keys) > 0 {
+				jobs = append(jobs, job{keys, strings.Join(sets, ", ")})
+			}
+		}
+		for _, jb := range jobs {
+			if err := s.lockKeys(child, jb.keys); err != nil {
+				return err
+			}
+			s.txWrites[child.Name] = child
+			if err := s.copyUp(x, child, child.Name, jb.keys, ""); err != nil {
+				return err
+			}
+			if _, err := s.nativeOnOwnRows(x, child, child.Name, "", jb.set, jb.keys, "", "", ""); err != nil {
+				return err
+			}
+		}
+		if len(jobs) > 0 {
+			if err := s.checkUniques(x, child, child.Uniques, false); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
