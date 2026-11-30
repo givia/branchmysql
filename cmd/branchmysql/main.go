@@ -8,8 +8,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/givia/mysqlcow/internal/proxy"
-	"github.com/givia/mysqlcow/internal/rewrite"
+	"github.com/givia/branchmysql/internal/proxy"
+	"github.com/givia/branchmysql/internal/rewrite"
 )
 
 func env(name, def string) string {

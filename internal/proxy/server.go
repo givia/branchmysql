@@ -18,8 +18,8 @@ import (
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/server"
 
-	"github.com/givia/mysqlcow/internal/catalog"
-	"github.com/givia/mysqlcow/internal/rewrite"
+	"github.com/givia/branchmysql/internal/catalog"
+	"github.com/givia/branchmysql/internal/rewrite"
 )
 
 // Config configures a proxy instance.

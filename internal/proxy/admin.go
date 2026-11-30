@@ -8,8 +8,8 @@ import (
 
 	"github.com/go-mysql-org/go-mysql/mysql"
 
-	"github.com/givia/mysqlcow/internal/catalog"
-	"github.com/givia/mysqlcow/internal/rewrite"
+	"github.com/givia/branchmysql/internal/catalog"
+	"github.com/givia/branchmysql/internal/rewrite"
 )
 
 // Proxy-level commands. They start with the word BRANCH, which is not valid

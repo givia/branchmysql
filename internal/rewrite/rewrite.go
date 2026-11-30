@@ -11,7 +11,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/opcode"
 	driver "github.com/pingcap/tidb/pkg/parser/test_driver"
 
-	"github.com/givia/mysqlcow/internal/catalog"
+	"github.com/givia/branchmysql/internal/catalog"
 )
 
 // Special table names understood by the rewriter inside SQL that the proxy

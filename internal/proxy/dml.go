@@ -14,8 +14,8 @@ import (
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 
-	"github.com/givia/mysqlcow/internal/catalog"
-	"github.com/givia/mysqlcow/internal/rewrite"
+	"github.com/givia/branchmysql/internal/catalog"
+	"github.com/givia/branchmysql/internal/rewrite"
 )
 
 // key is a logical primary key in canonical text form (one entry per PK column).

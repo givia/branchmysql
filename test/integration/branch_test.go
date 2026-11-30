@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/givia/mysqlcow/internal/rewrite"
+	"github.com/givia/branchmysql/internal/rewrite"
 )
 
 var shopSchema = []string{

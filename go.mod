@@ -1,4 +1,4 @@
-module github.com/givia/mysqlcow
+module github.com/givia/branchmysql
 
 go 1.26
 

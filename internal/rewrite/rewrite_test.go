@@ -7,7 +7,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 
-	"github.com/givia/mysqlcow/internal/catalog"
+	"github.com/givia/branchmysql/internal/catalog"
 )
 
 func testCtx(opts Options) *Ctx {

@@ -26,8 +26,8 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 
-	"github.com/givia/mysqlcow/internal/proxy"
-	"github.com/givia/mysqlcow/internal/rewrite"
+	"github.com/givia/branchmysql/internal/proxy"
+	"github.com/givia/branchmysql/internal/rewrite"
 )
 
 const brDB = "tpch_br"

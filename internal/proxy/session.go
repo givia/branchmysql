@@ -20,8 +20,8 @@ import (
 	pmysql "github.com/pingcap/tidb/pkg/parser/mysql"
 	_ "github.com/pingcap/tidb/pkg/parser/test_driver"
 
-	"github.com/givia/mysqlcow/internal/catalog"
-	"github.com/givia/mysqlcow/internal/rewrite"
+	"github.com/givia/branchmysql/internal/catalog"
+	"github.com/givia/branchmysql/internal/rewrite"
 )
 
 // Session is one client connection. Each session owns exactly one backend

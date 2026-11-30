@@ -12,7 +12,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/givia/mysqlcow/internal/catalog"
+	"github.com/givia/branchmysql/internal/catalog"
 )
 
 // Strategy selects how the visible-row derived table is expressed.
