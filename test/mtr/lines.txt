@@ -26,3 +26,13 @@ type_decimal 617
 type_datetime 882
 select_found 239
 key 747
+func_str 2677
+func_math 1271
+type_varchar 180
+type_enum 392
+type_set 134
+select_all 4000
+order_by_all 3000
+view 6439
+temp_table 451
+auto_increment 404

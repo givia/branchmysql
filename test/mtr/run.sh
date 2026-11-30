@@ -29,7 +29,8 @@ TESTS=("$@")
 if [ ${#TESTS[@]} -eq 0 ]; then
   TESTS=(join join_nested join_outer derived with_recursive with_non_recursive window_functions window_functions_bugs
     group_by distinct having union insert insert_select insert_update update delete multi_update null func_group case
-    subquery_all limit count_distinct type_decimal type_datetime select_found key)
+    subquery_all limit count_distinct type_decimal type_datetime select_found key
+    func_str func_math type_varchar type_enum type_set select_all order_by_all view temp_table auto_increment)
 fi
 QUEUE=$OUT/queue
 for t in "${TESTS[@]}"; do

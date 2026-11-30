@@ -768,6 +768,13 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 				return s.doRenameTables(x, n)
 			}
 		}
+	case *ast.LoadDataStmt:
+		if t := x.ManagedTable(n.Table); t != nil {
+			if err := s.implicitBegin(); err != nil {
+				return nil, err
+			}
+			return s.doLoadData(x, n, t)
+		}
 	case *ast.AnalyzeTableStmt:
 		// Statistics maintenance only reads the table; allowed on branched
 		// tables (the statistics describe the shared physical table).
@@ -962,7 +969,7 @@ func stmtKind(st ast.StmtNode) string {
 func causesImplicitCommit(st ast.StmtNode) bool {
 	switch st.(type) {
 	case ast.DDLNode, *ast.LockTablesStmt, *ast.UnlockTablesStmt, *ast.GrantStmt, *ast.RevokeStmt,
-		*ast.CreateUserStmt, *ast.DropUserStmt, *ast.AlterUserStmt, *ast.LoadDataStmt, *ast.AnalyzeTableStmt:
+		*ast.CreateUserStmt, *ast.DropUserStmt, *ast.AlterUserStmt, *ast.AnalyzeTableStmt:
 		return true
 	}
 	return false

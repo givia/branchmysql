@@ -1787,3 +1787,36 @@ func TestLockTables(t *testing.T) {
 	}
 	mustExec(t, a2, "UNLOCK TABLES")
 }
+
+func TestLoadData(t *testing.T) {
+	e := newEnv(t, "bm_load", defaultOpts(), shopSchema, "customer", "orders")
+	ctx := context.Background()
+	var dir string
+	if err := e.backend.QueryRowContext(ctx, "SELECT @@secure_file_priv").Scan(&dir); err != nil || dir == "" {
+		t.Skip("backend has no secure_file_priv directory")
+	}
+	integ := e.conn(t, "")
+	mustExec(t, integ, "BRANCH CREATE A")
+	a := e.conn(t, "A")
+	file := fmt.Sprintf("%sbm_load_%d.txt", dir, time.Now().UnixNano())
+	// A file with a duplicate key (1), new rows, and a defaulted column.
+	mustExec(t, e.backend, fmt.Sprintf("SELECT * FROM (SELECT 1 AS id, 'Dup' AS name UNION ALL SELECT 70, 'New1' UNION ALL SELECT 71, 'New2') AS s INTO OUTFILE '%s' FIELDS TERMINATED BY ','", file))
+	_, err := a.ExecContext(ctx, fmt.Sprintf("LOAD DATA INFILE '%s' INTO TABLE customer FIELDS TERMINATED BY ',' (id, name) SET city = 'Loaded'", file))
+	expectErr(t, err, 1062)
+	expect(t, rows(t, a, "SELECT COUNT(*) FROM customer"), "5") // nothing loaded
+	r := mustExec(t, a, fmt.Sprintf("LOAD DATA INFILE '%s' IGNORE INTO TABLE customer FIELDS TERMINATED BY ',' (id, name) SET city = 'Loaded'", file))
+	if n, _ := r.RowsAffected(); n != 2 {
+		t.Fatalf("IGNORE: affected %d, want 2", n)
+	}
+	expect(t, rows(t, a, "SELECT id, name, city FROM customer WHERE id IN (1, 70, 71) ORDER BY id"), "1|Alice|Amsterdam", "70|New1|Loaded", "71|New2|Loaded")
+	r = mustExec(t, a, fmt.Sprintf("LOAD DATA INFILE '%s' REPLACE INTO TABLE customer FIELDS TERMINATED BY ',' (id, @n) SET name = UPPER(@n), city = 'R'", file))
+	if n, _ := r.RowsAffected(); n != 6 {
+		t.Fatalf("REPLACE: affected %d, want 6", n)
+	}
+	expect(t, rows(t, a, "SELECT name FROM customer WHERE id = 1"), "DUP")
+	expect(t, rows(t, integ, "SELECT COUNT(*) FROM customer WHERE id >= 70"), "0")
+	_, err = a.ExecContext(ctx, fmt.Sprintf("LOAD DATA LOCAL INFILE '%s' INTO TABLE customer", file))
+	if err == nil {
+		t.Fatal("LOAD DATA LOCAL into a branched table succeeded")
+	}
+}
