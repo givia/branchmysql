@@ -65,6 +65,8 @@ type Session struct {
 
 	lockWaitTimeout int64           // @@innodb_lock_wait_timeout, for predicate-lock waits
 	serialLocked    map[string]bool // SERIALIZABLE: tables range-locked by this transaction
+	writeDepth      int             // nesting of writeTx (statements built from others)
+	ignoreErrs      bool            // running UPDATE/DELETE IGNORE
 
 	// Warnings of the user's statement when the proxy ran statements of its
 	// own after it (COMMIT, checks, ALTER for auto-manage): MySQL's
@@ -583,11 +585,15 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 		if err := s.implicitBegin(); err != nil {
 			return nil, err
 		}
+		s.ignoreErrs = n.IgnoreErr
+		defer func() { s.ignoreErrs = false }()
 		return s.doUpdate(x, n, sql, args)
 	case *ast.DeleteStmt:
 		if err := s.implicitBegin(); err != nil {
 			return nil, err
 		}
+		s.ignoreErrs = n.IgnoreErr
+		defer func() { s.ignoreErrs = false }()
 		return s.doDelete(x, n, sql, args)
 	case *ast.ExplainStmt:
 		if show, ok := n.Stmt.(*ast.ShowStmt); ok { // DESCRIBE t
@@ -607,7 +613,33 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 			return s.generic(x, st, sql, args, binary)
 		}
 		// EXPLAIN of INSERT/UPDATE/DELETE executes nothing: MySQL shows the
-		// plan of the statement on the physical tables.
+		// plan of the statement on the physical tables (through logical
+		// views, of the statement on their base tables).
+		if s.touchesManaged(x, n.Stmt) {
+			if m := explainPrefix.FindString(sql); m != "" && args == nil {
+				inner, err := x.ParseOne(sql[len(m):])
+				if err == nil {
+					if err := s.prepareViewDML(x, inner); err != nil {
+						return nil, err
+					}
+					// The physical table has more columns than the logical one.
+					if ins, ok := inner.(*ast.InsertStmt); ok && len(ins.Columns) == 0 && !ins.Setlist {
+						if _, tn := tableSourceOf(ins.Table); tn != nil {
+							if t := x.ManagedTable(tn); t != nil {
+								for _, c := range t.Columns {
+									ins.Columns = append(ins.Columns, &ast.ColumnName{Name: ast.NewCIStr(c)})
+								}
+							}
+						}
+					}
+					out, err := x.Restore(inner)
+					if err != nil {
+						return nil, err
+					}
+					return s.exec(m+out, binary)
+				}
+			}
+		}
 		return s.passthrough(sql, args, binary)
 	case *ast.BeginStmt:
 		if n.AsOf != nil || n.CausalConsistencyOnly {
@@ -1229,6 +1261,11 @@ func (s *Session) writeTx(fn func() (*mysql.Result, error)) (*mysql.Result, erro
 		return nil, mysql.NewError(mysql.ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION,
 			fmt.Sprintf("BranchMySQL: session is a read-only view of branch '%s' at revision %d", s.branch.Name, s.asOf))
 	}
+	if s.writeDepth > 0 { // part of an enclosing statement
+		return fn()
+	}
+	s.writeDepth++
+	defer func() { s.writeDepth-- }()
 	auto := !s.inTx
 	if auto {
 		if err := s.beginBackend("BEGIN"); err != nil {

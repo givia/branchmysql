@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"reflect"
@@ -78,6 +79,17 @@ func (s *Session) queryKeys(x *rewrite.Ctx, sql string) ([]key, error) {
 		return nil, err
 	}
 	r, err := s.exec(out, false)
+	if err != nil && s.ignoreErrs && isSubqueryRows(err) {
+		if sel, ok := st.(*ast.SelectStmt); ok && sel.Fields != nil {
+			for i, f := range sel.Fields.Fields {
+				f.AsName = ast.NewCIStr(fmt.Sprintf("_bm_k%d", i))
+			}
+			if out, err = x.Restore(st); err != nil {
+				return nil, err
+			}
+		}
+		r, err = s.selectIgnoring(out)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -411,11 +423,8 @@ func (s *Session) doUpdate(x *rewrite.Ctx, n *ast.UpdateStmt, sql string, args [
 		if c.Table.O != "" && !strings.EqualFold(c.Table.O, alias) {
 			return nil, rewrite.Unsupported("UPDATE assigning columns of another table")
 		}
-		if catalog.IsMetaColumn(c.Name.O) {
+		if catalog.IsMetaColumn(c.Name.O) || !t.HasColumn(c.Name.O) {
 			return nil, mysql.NewError(mysql.ER_BAD_FIELD_ERROR, fmt.Sprintf("Unknown column '%s' in 'field list'", c.Name.O))
-		}
-		if t.PKIndex(c.Name.O) >= 0 {
-			return nil, rewrite.Unsupported("updating primary key columns of branched tables")
 		}
 		if err := checkNoMetaRefs(a.Expr, alias); err != nil {
 			return nil, err
@@ -668,9 +677,6 @@ func (s *Session) doInsert(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table) 
 		if catalog.IsMetaColumn(a.Column.Name.O) {
 			return nil, mysql.NewError(mysql.ER_BAD_FIELD_ERROR, fmt.Sprintf("Unknown column '%s' in 'field list'", a.Column.Name.O))
 		}
-		if t.PKIndex(a.Column.Name.O) >= 0 {
-			return nil, rewrite.Unsupported("ON DUPLICATE KEY UPDATE of primary key columns of branched tables")
-		}
 		if err := checkNoMetaRefs(a.Expr, t.Name); err != nil {
 			return nil, err
 		}
@@ -683,6 +689,11 @@ func (s *Session) doInsert(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table) 
 		}
 	}
 	upsert := len(n.OnDuplicate) > 0
+	for _, a := range n.OnDuplicate {
+		if t.PKIndex(a.Column.Name.O) >= 0 {
+			return s.writeTx(func() (*mysql.Result, error) { return s.upsertMovingKeys(x, n, t) })
+		}
+	}
 	// Fast path: INSERT ... SELECT that generates every key (AUTO_INCREMENT
 	// column omitted) needs no per-row key handling.
 	if n.Select != nil && !upsert && !n.IsReplace && t.AutoInc != "" && len(t.PK) == 1 && strings.EqualFold(t.PK[0], t.AutoInc) && len(n.Columns) > 0 {
@@ -1448,6 +1459,17 @@ func (s *Session) queryKeysSkipping(x *rewrite.Ctx, sql, skip string) ([]key, er
 		return nil, err
 	}
 	r, err := s.exec(out, false)
+	if err != nil && s.ignoreErrs && isSubqueryRows(err) {
+		if sel, ok := st.(*ast.SelectStmt); ok && sel.Fields != nil {
+			for i, f := range sel.Fields.Fields {
+				f.AsName = ast.NewCIStr(fmt.Sprintf("_bm_k%d", i))
+			}
+			if out, err = x.Restore(st); err != nil {
+				return nil, err
+			}
+		}
+		r, err = s.selectIgnoring(out)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -2048,4 +2070,183 @@ func (s *Session) cascadeKeyMoves(x *rewrite.Ctx, t *catalog.Table, moves [][2]k
 		}
 	}
 	return nil
+}
+
+// upsertMovingKeys runs INSERT ... ON DUPLICATE KEY UPDATE whose update
+// assigns primary-key columns, row by row as MySQL defines it: a row that
+// conflicts with no visible row is inserted; otherwise the first conflicting
+// row (primary key, then each UNIQUE key) is updated - possibly moving its
+// key - through the UPDATE path, with VALUES(col) bound to the row's values.
+func (s *Session) upsertMovingKeys(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table) (*mysql.Result, error) {
+	var assigns []string
+	for _, a := range n.OnDuplicate {
+		bad := ""
+		a.Expr.Accept(&colVisitor{fn: func(c *ast.ColumnName) {
+			if c.Table.O != "" && !strings.EqualFold(c.Table.O, t.Name) {
+				bad = c.Table.O + "." + c.Name.O
+			}
+		}})
+		if bad != "" {
+			return nil, rewrite.Unsupported("ON DUPLICATE KEY UPDATE changing a primary key with a reference to " + bad)
+		}
+		txt, err := x.Restore(a)
+		if err != nil {
+			return nil, err
+		}
+		assigns = append(assigns, txt)
+	}
+	if n.Select != nil {
+		if err := s.materializeSelect(x, n); err != nil {
+			return nil, err
+		}
+	}
+	if len(n.Columns) == 0 {
+		for _, c := range t.Columns {
+			n.Columns = append(n.Columns, &ast.ColumnName{Name: ast.NewCIStr(c)})
+		}
+	}
+	colIdx := func(name string) int {
+		for j, c := range n.Columns {
+			if strings.EqualFold(c.Name.O, name) {
+				return j
+			}
+		}
+		return -1
+	}
+	var affected uint64
+	var lastID uint64
+	for _, row := range n.Lists {
+		if len(row) != len(n.Columns) {
+			return nil, mysql.NewDefaultError(mysql.ER_WRONG_VALUE_COUNT_ON_ROW, 1)
+		}
+		for i, e := range row {
+			if _, isDefault := e.(*ast.DefaultExpr); !isDefault && !rewrite.IsConst(e) {
+				lit, err := s.evalExpr(x, e)
+				if err != nil {
+					return nil, err
+				}
+				row[i] = lit
+			}
+		}
+		// The first conflicting visible row.
+		var target key
+		groups := [][]string{t.PK}
+		for _, u := range t.Uniques {
+			groups = append(groups, u.Cols)
+		}
+		for _, cols := range groups {
+			var conds []string
+			for _, c := range cols {
+				i := colIdx(c)
+				if i < 0 {
+					conds = nil
+					break
+				}
+				v, ok := rewrite.ConstValue(row[i])
+				if !ok || v == nil {
+					conds = nil
+					break
+				}
+				txt, err := x.Restore(row[i])
+				if err != nil {
+					return nil, err
+				}
+				conds = append(conds, fmt.Sprintf("`_bm_u`.%s = %s", q(c), txt))
+			}
+			if conds == nil {
+				continue
+			}
+			keys, err := s.candidates(x, t, "_bm_u", " WHERE "+strings.Join(conds, " AND "), "", " LIMIT 1")
+			if err != nil {
+				return nil, err
+			}
+			if len(keys) > 0 {
+				target = keys[0]
+				break
+			}
+		}
+		if target == nil {
+			ins := &ast.InsertStmt{Table: n.Table, Columns: n.Columns, Lists: [][]ast.ExprNode{row}, IgnoreErr: n.IgnoreErr}
+			r, err := s.insertRows(x, ins, t)
+			if err != nil {
+				return nil, err
+			}
+			affected += r.AffectedRows
+			if r.InsertId != 0 {
+				lastID = r.InsertId
+			}
+			continue
+		}
+		var where []string
+		for i, p := range t.PK {
+			where = append(where, fmt.Sprintf("%s = %s", q(p), catalog.QuoteString(target[i], s.noBackslash)))
+		}
+		sql := fmt.Sprintf("UPDATE %s SET %s WHERE %s", q(t.Name), strings.Join(assigns, ", "), strings.Join(where, " AND "))
+		st, err := x.ParseOne(sql)
+		if err != nil {
+			return nil, fmt.Errorf("internal: %w (%s)", err, sql)
+		}
+		upd := st.(*ast.UpdateStmt)
+		upd.IgnoreErr = n.IgnoreErr
+		vals := map[string]ast.ExprNode{}
+		for i, c := range n.Columns {
+			vals[strings.ToLower(c.Name.O)] = row[i]
+		}
+		upd.Accept(&valuesBinder{vals: vals})
+		r, err := s.doUpdate(x, upd, sql, nil)
+		if err != nil {
+			return nil, err
+		}
+		if changedRows(r) > 0 {
+			affected += 2
+		}
+	}
+	return &mysql.Result{AffectedRows: affected, InsertId: lastID}, nil
+}
+
+// changedRows: the "Changed" count of an UPDATE result.
+func changedRows(r *mysql.Result) uint64 {
+	if r == nil {
+		return 0
+	}
+	var matched, changed, warnings uint64
+	if _, err := fmt.Sscanf(r.StatusMessage, "Rows matched: %d  Changed: %d  Warnings: %d", &matched, &changed, &warnings); err == nil {
+		return changed
+	}
+	return r.AffectedRows
+}
+
+// valuesBinder replaces VALUES(col) with the inserted row's value.
+type valuesBinder struct{ vals map[string]ast.ExprNode }
+
+func (v *valuesBinder) Enter(n ast.Node) (ast.Node, bool) { return n, false }
+func (v *valuesBinder) Leave(n ast.Node) (ast.Node, bool) {
+	if ve, ok := n.(*ast.ValuesExpr); ok && ve.Column != nil {
+		if e, ok := v.vals[strings.ToLower(ve.Column.Name.Name.O)]; ok {
+			return e, true
+		}
+		return ast.NewValueExpr(nil, "", ""), true
+	}
+	return n, true
+}
+
+func isSubqueryRows(err error) bool {
+	var me *mysql.MyError
+	return errors.As(unwrapMyError(err), &me) && me.Code == 1242
+}
+
+// selectIgnoring evaluates a key query the way UPDATE/DELETE IGNORE evaluate
+// their WHERE: errors such as "Subquery returns more than 1 row" become
+// warnings and skip the row (CREATE TEMPORARY TABLE ... IGNORE SELECT does
+// exactly that).
+func (s *Session) selectIgnoring(sql string) (*mysql.Result, error) {
+	const tmp = "`_bm_ignore_keys`"
+	if _, err := s.be.Execute("DROP TEMPORARY TABLE IF EXISTS " + tmp); err != nil {
+		return nil, err
+	}
+	if _, err := s.exec("CREATE TEMPORARY TABLE "+tmp+" IGNORE AS "+sql, false); err != nil {
+		return nil, err
+	}
+	defer s.be.Execute("DROP TEMPORARY TABLE IF EXISTS " + tmp)
+	return s.exec("SELECT * FROM "+tmp, false)
 }

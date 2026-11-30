@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -19,27 +20,27 @@ import (
 // "not updatable" error.
 
 // mergeView returns the base table and WHERE of a mergeable logical view.
-func (s *Session) mergeView(x *rewrite.Ctx, tn *ast.TableName) (*ast.TableName, ast.ExprNode, bool) {
+func (s *Session) mergeView(x *rewrite.Ctx, tn *ast.TableName) (*ast.TableName, ast.ExprNode, string, bool) {
 	for depth := 0; depth < 16; depth++ {
 		lv := x.LogicalView(tn)
 		if lv == nil {
-			return tn, nil, true
+			return tn, nil, "", true
 		}
 		if len(lv.Cols) > 0 {
-			return nil, nil, false
+			return nil, nil, "", false
 		}
 		st, err := x.ParseOne(lv.SQL)
 		if err != nil {
-			return nil, nil, false
+			return nil, nil, "", false
 		}
 		sel, ok := st.(*ast.SelectStmt)
 		if !ok || sel.Distinct || sel.GroupBy != nil || sel.Having != nil || sel.Limit != nil || sel.OrderBy != nil ||
 			sel.With != nil || len(sel.WindowSpecs) > 0 || sel.From == nil || sel.Fields == nil {
-			return nil, nil, false
+			return nil, nil, "", false
 		}
 		ts, base := tableSourceOf(sel.From)
 		if base == nil {
-			return nil, nil, false
+			return nil, nil, "", false
 		}
 		for _, f := range sel.Fields.Fields {
 			if f.WildCard != nil {
@@ -47,25 +48,34 @@ func (s *Session) mergeView(x *rewrite.Ctx, tn *ast.TableName) (*ast.TableName, 
 			}
 			c, ok := f.Expr.(*ast.ColumnNameExpr)
 			if !ok || (f.AsName.O != "" && f.AsName.L != c.Name.Name.L) {
-				return nil, nil, false
+				return nil, nil, "", false
 			}
 		}
+		// Subqueries in the WHERE are fine as long as they don't read the
+		// view's own base table (MySQL's rule for updatable views).
 		if sel.Where != nil && hasSubquery(sel.Where) {
-			return nil, nil, false
+			for _, other := range rewrite.TableNames(sel.Where) {
+				if strings.EqualFold(other.Name.O, base.Name.O) {
+					return nil, nil, "", false
+				}
+			}
 		}
-		_ = ts
+		from := base.Name.L
+		if ts.AsName.L != "" {
+			from = ts.AsName.L
+		}
 		if inner := x.LogicalView(base); inner != nil {
 			// A view over a view: only the innermost WHERE is kept below,
 			// so require the outer one to have none.
 			if sel.Where != nil {
-				return nil, nil, false
+				return nil, nil, "", false
 			}
 			tn = base
 			continue
 		}
-		return base, sel.Where, true
+		return base, sel.Where, from, true
 	}
-	return nil, nil, false
+	return nil, nil, "", false
 }
 
 func hasSubquery(e ast.Node) bool {
@@ -85,15 +95,32 @@ func (f *subqFinder) Enter(n ast.Node) (ast.Node, bool) {
 }
 func (f *subqFinder) Leave(n ast.Node) (ast.Node, bool) { return n, true }
 
-type requalifier struct{ alias ast.CIStr }
+// requalifier points the columns of a view's WHERE at the statement's alias
+// of the base table: every column outside subqueries, and inside subqueries
+// the columns qualified with the view's own name for its base table.
+type requalifier struct {
+	alias ast.CIStr
+	from  string
+	depth int
+}
 
 func (r *requalifier) Enter(n ast.Node) (ast.Node, bool) {
-	if c, ok := n.(*ast.ColumnName); ok {
-		c.Schema, c.Table = ast.CIStr{}, r.alias
+	switch c := n.(type) {
+	case *ast.SubqueryExpr:
+		r.depth++
+	case *ast.ColumnName:
+		if r.depth == 0 || (c.Table.L != "" && c.Table.L == r.from) {
+			c.Schema, c.Table = ast.CIStr{}, r.alias
+		}
 	}
 	return n, false
 }
-func (r *requalifier) Leave(n ast.Node) (ast.Node, bool) { return n, true }
+func (r *requalifier) Leave(n ast.Node) (ast.Node, bool) {
+	if _, ok := n.(*ast.SubqueryExpr); ok {
+		r.depth--
+	}
+	return n, true
+}
 
 func andExpr(a, b ast.ExprNode) ast.ExprNode {
 	if a == nil {
@@ -129,7 +156,7 @@ func (s *Session) expandViewTargets(x *rewrite.Ctx, refs *ast.TableRefsClause, k
 		if x.LogicalView(src.tn) == nil {
 			continue
 		}
-		base, where, ok := s.mergeView(x, src.tn)
+		base, where, from, ok := s.mergeView(x, src.tn)
 		isTarget := targets == nil || targets[src.alias] || targets[src.tn.Name.L]
 		if !ok {
 			if isTarget {
@@ -144,7 +171,7 @@ func (s *Session) expandViewTargets(x *rewrite.Ctx, refs *ast.TableRefsClause, k
 		src.ts.Source = &ast.TableName{Name: base.Name, Schema: base.Schema}
 		src.ts.AsName = alias
 		if where != nil {
-			where.Accept(&requalifier{alias: alias})
+			where.Accept(&requalifier{alias: alias, from: from})
 			cond = andExpr(cond, where)
 		}
 	}

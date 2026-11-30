@@ -485,7 +485,6 @@ func TestUnsupportedIsExplicit(t *testing.T) {
 		"ALTER TABLE customer ADD COLUMN branch_id INT",
 		"DROP TABLE orders",
 		"LOCK TABLES customer WRITE",
-		"INSERT INTO customer VALUES (1, 'x', 'y') ON DUPLICATE KEY UPDATE id = 5",
 		"INSERT INTO customer (id, name, city) VALUES (CHAR_LENGTH(name), 'x', 'y')",
 	} {
 		_, err := a.ExecContext(ctx, q)
@@ -964,6 +963,15 @@ func TestUpserts(t *testing.T) {
 	// From a branched table into itself.
 	mustExec(t, a, "INSERT INTO account (id, email, visits) SELECT id + 1000, CONCAT('copy-', email), visits FROM account WHERE id = 1")
 	expect(t, rows(t, a, "SELECT email FROM account WHERE id = 1001"), "copy-bob@x.com")
+
+	// ON DUPLICATE KEY UPDATE may move the conflicting row's key.
+	affected("INSERT INTO account (id, email, visits) VALUES (1001, 'z', 0) ON DUPLICATE KEY UPDATE id = id + 1000, visits = VALUES(visits) + 5", 2)
+	expect(t, rows(t, a, "SELECT id, email, visits FROM account WHERE id IN (1001, 2001)"), "2001|copy-bob@x.com|5")
+	affected("INSERT INTO account (id, email, visits) VALUES (3000, 'copy-bob@x.com', 0) ON DUPLICATE KEY UPDATE id = 3001", 2) // via the UNIQUE email
+	affected("INSERT INTO account (id, email, visits) VALUES (3002, 'fresh3002', 0) ON DUPLICATE KEY UPDATE id = 1", 1)         // no conflict: inserted
+	_, err = a.ExecContext(ctx, "INSERT INTO account (id, email) VALUES (3001, 'q') ON DUPLICATE KEY UPDATE id = 1")
+	expectErr(t, err, 1062)
+	expect(t, rows(t, a, "SELECT id FROM account WHERE email = 'copy-bob@x.com'"), "3001")
 	expect(t, rows(t, integ, "SELECT COUNT(*) FROM account"), "2")
 }
 
@@ -1009,6 +1017,15 @@ func TestMultiTableDML(t *testing.T) {
 
 	_, err := a.ExecContext(context.Background(), "DELETE c, r FROM customer c JOIN region_note r ON r.city = c.city")
 	expectErr(t, err, 1235) // branched and unbranched targets together
+
+	// IGNORE turns "Subquery returns more than 1 row" into a skipped row.
+	const multi = "c.name <> (SELECT 'zz' FROM customer c2 WHERE c2.id >= c.id)"
+	_, err = a.ExecContext(context.Background(), "DELETE c, o FROM customer c JOIN orders o ON o.customer_id = c.id WHERE "+multi)
+	expectErr(t, err, 1242)
+	affected("DELETE IGNORE c, o FROM customer c JOIN orders o ON o.customer_id = c.id WHERE "+multi, 0)
+	affected("UPDATE IGNORE customer c SET name = 'Z' WHERE "+multi, 1) // id 5: one row
+	affected("DELETE IGNORE FROM c USING customer c WHERE "+multi, 1)
+	expect(t, rows(t, a, "SELECT id, name FROM customer ORDER BY id"), "1|Alice")
 }
 
 func TestSchemaChanges(t *testing.T) {
@@ -1371,6 +1388,15 @@ func TestLogicalViews(t *testing.T) {
 	mustExec(t, integ, "DROP VIEW top_name, big_spenders")
 	_, err = a.ExecContext(ctx, "SELECT * FROM big_spenders")
 	expectErr(t, err, 1146)
+
+	// INSERT ... SELECT between merge views with subqueries; EXPLAIN of it.
+	mustExec(t, a, "CREATE VIEW few AS SELECT * FROM orders WHERE customer_id IN (SELECT id FROM customer WHERE city = 'Utrecht')")
+	mustExec(t, a, "CREATE VIEW cheap AS SELECT * FROM orders WHERE amount < 60")
+	if len(rows(t, a, "EXPLAIN INSERT INTO few SELECT id + 100, 3, amount FROM cheap")) == 0 {
+		t.Fatal("EXPLAIN printed no plan")
+	}
+	mustExec(t, a, "INSERT INTO few SELECT id + 100, 3, amount FROM cheap")
+	expect(t, rows(t, a, "SELECT id, amount FROM few ORDER BY id"), "12|500", "111|50", "113|20")
 }
 
 func TestRangeLocks(t *testing.T) {
