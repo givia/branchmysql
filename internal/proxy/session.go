@@ -52,6 +52,15 @@ type Session struct {
 	sqlMode     string       // session sql_mode as text
 	fkChecks    bool         // @@foreign_key_checks
 
+	// Isolation as the application set it. The backend transaction always
+	// runs at READ COMMITTED (the proxy's own reads need the latest committed
+	// state); REPEATABLE READ is provided for branched tables by pinning a
+	// snapshot revision at the transaction's first consistent read.
+	sessIso string // session level, e.g. "REPEATABLE-READ"
+	nextIso string // one-shot SET TRANSACTION ISOLATION LEVEL
+	txIso   string // level of the open transaction
+	snapRev int64  // pinned snapshot revision of the own branch, -1 = none
+
 	// Warnings of the user's statement when the proxy ran statements of its
 	// own after it (COMMIT, checks, ALTER for auto-manage): MySQL's
 	// SHOW WARNINGS would describe those instead.
@@ -88,7 +97,7 @@ func (s *Session) reapIdle(c *server.Conn, done <-chan struct{}) {
 func (s *Session) touch() { s.lastActive.Store(time.Now().UnixNano()) }
 
 func newSession(p *Proxy) *Session {
-	return &Session{p: p, parser: parser.New(), asOf: -1, opts: p.cfg.Rewrite, autocommit: true}
+	return &Session{p: p, parser: parser.New(), asOf: -1, opts: p.cfg.Rewrite, autocommit: true, snapRev: -1}
 }
 
 func (s *Session) logf(format string, args ...any) {
@@ -128,8 +137,15 @@ func (s *Session) init(c *server.Conn) error {
 		return err
 	}
 	s.be = be
-	if _, err := be.Execute("SET SESSION transaction_isolation = 'READ-COMMITTED'"); err != nil {
-		return err
+	if r, err := be.Execute("SELECT @@SESSION.transaction_isolation"); err == nil {
+		s.sessIso, _ = r.GetString(0, 0)
+	}
+	if s.sessIso == "SERIALIZABLE" {
+		// Not provided: run such sessions at REPEATABLE READ.
+		if _, err := be.Execute("SET SESSION transaction_isolation = 'REPEATABLE-READ'"); err != nil {
+			return err
+		}
+		s.sessIso = "REPEATABLE-READ"
 	}
 	// The connection collation the client asked for in its handshake.
 	if coll, err := charset.GetCollationByID(int(c.Charset())); err == nil {
@@ -463,6 +479,15 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 		if err := s.implicitBegin(); err != nil {
 			return nil, err
 		}
+		// Locking reads (FOR UPDATE/SHARE) read the latest committed state,
+		// plain reads the transaction's snapshot, as in InnoDB.
+		if sel, ok := st.(*ast.SelectStmt); !ok || sel.LockInfo == nil || sel.LockInfo.LockType == ast.SelectLockNone {
+			chain, err := s.readChain()
+			if err != nil {
+				return nil, err
+			}
+			x.Chain = chain
+		}
 		return s.doSelect(x, st, sql, args, binary)
 	case *ast.InsertStmt:
 		if err := s.implicitBegin(); err != nil {
@@ -512,11 +537,19 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 				return nil, err
 			}
 		}
+		if _, err := s.be.Execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
+			return nil, err
+		}
 		r, err := s.passthrough(sql, args, false)
 		if err != nil {
 			return nil, err
 		}
 		s.startTx()
+		if consistentSnapshot.MatchString(sql) && s.txIso == "REPEATABLE-READ" {
+			if err := s.pinSnapshot(); err != nil {
+				return nil, err
+			}
+		}
 		return r, nil
 	case *ast.CommitStmt:
 		if n.CompletionType != ast.CompletionTypeDefault {
@@ -736,6 +769,8 @@ func (s *Session) explainVariant(sql string, args []any, binary bool) (*mysql.Re
 	return r, true, err
 }
 
+var consistentSnapshot = regexp.MustCompile(`(?i)WITH\s+CONSISTENT\s+SNAPSHOT`)
+
 func stmtKind(st ast.StmtNode) string {
 	k := fmt.Sprintf("%T", st)
 	k = strings.TrimPrefix(k, "*ast.")
@@ -892,11 +927,47 @@ func (s *Session) implicitBegin() error {
 	if s.autocommit || s.inTx {
 		return nil
 	}
-	if _, err := s.be.Execute("BEGIN"); err != nil {
+	if err := s.beginBackend("BEGIN"); err != nil {
 		return err
 	}
 	s.startTx()
 	return nil
+}
+
+// beginBackend starts a backend transaction at READ COMMITTED whatever the
+// session level, which the proxy's locking protocol relies on.
+func (s *Session) beginBackend(sql string) error {
+	if _, err := s.be.Execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
+		return err
+	}
+	_, err := s.be.Execute(sql)
+	return err
+}
+
+// readChain is the chain for a consistent (non-locking) read: in a
+// REPEATABLE READ transaction the own branch is limited to the snapshot
+// revision pinned at the first such read, plus the transaction's own rows.
+func (s *Session) readChain() ([]catalog.Level, error) {
+	if !s.inTx || s.txIso != "REPEATABLE-READ" || s.asOf >= 0 {
+		return s.chain, nil
+	}
+	if s.snapRev < 0 {
+		if err := s.pinSnapshot(); err != nil {
+			return nil, err
+		}
+	}
+	c := append([]catalog.Level{}, s.chain...)
+	c[0].Bound, c[0].Temp = s.snapRev, s.txTemp
+	return c, nil
+}
+
+func (s *Session) pinSnapshot() error {
+	r, err := s.be.Execute(fmt.Sprintf("SELECT head_revision FROM %s WHERE id = %d", s.p.cat.T(catalog.BranchesTable), s.branch.ID))
+	if err != nil {
+		return err
+	}
+	s.snapRev, err = r.GetInt(0, 0)
+	return err
 }
 
 // ---------------------------------------------------------------------------
@@ -909,11 +980,17 @@ func (s *Session) startTx() {
 	// backend connection ids are unique while the connection lives.
 	s.txTemp = catalog.TempBase + s.beConnID<<24 + (s.txSeq & 0xFFFFFF)
 	s.txWrites = map[string]*catalog.Table{}
+	s.txIso = s.sessIso
+	if s.nextIso != "" {
+		s.txIso, s.nextIso = s.nextIso, ""
+	}
+	s.snapRev = -1
 }
 
 func (s *Session) endTx() {
 	s.inTx = false
 	s.txWrites = nil
+	s.snapRev = -1
 }
 
 // commitTx publishes the transaction's rows as the branch's next revision and
@@ -976,7 +1053,7 @@ func (s *Session) writeTx(fn func() (*mysql.Result, error)) (*mysql.Result, erro
 	}
 	auto := !s.inTx
 	if auto {
-		if _, err := s.be.Execute("BEGIN"); err != nil {
+		if err := s.beginBackend("BEGIN"); err != nil {
 			return nil, err
 		}
 		s.startTx()
@@ -1043,6 +1120,7 @@ func (s *Session) afterError(err error) {
 
 func (s *Session) doSet(n *ast.SetStmt, sql string, args []any) (*mysql.Result, error) {
 	newAC, acChanged := s.autocommit, false
+	pendingNext, pendingSess := "", ""
 	for _, va := range n.Variables {
 		name := strings.ToLower(va.Name)
 		switch {
@@ -1055,8 +1133,15 @@ func (s *Session) doSet(n *ast.SetStmt, sql string, args []any) (*mysql.Result, 
 		case strings.Contains(name, "isolation"):
 			v, ok := rewrite.ConstValue(va.Value)
 			lvl := strings.ToUpper(strings.ReplaceAll(fmt.Sprint(v), " ", "-"))
-			if !ok || lvl != "READ-COMMITTED" {
-				return nil, rewrite.Unsupported(fmt.Sprintf("transaction isolation level %v (BranchMySQL provides READ COMMITTED semantics only)", v))
+			switch {
+			case !ok:
+				return nil, rewrite.Unsupported("SET transaction isolation to a non-constant value")
+			case lvl == "SERIALIZABLE":
+				return nil, rewrite.Unsupported("transaction isolation level SERIALIZABLE (BranchMySQL provides READ UNCOMMITTED, READ COMMITTED and REPEATABLE READ)")
+			case strings.HasSuffix(name, "one_shot"):
+				pendingNext = lvl
+			case !va.IsGlobal:
+				pendingSess = lvl
 			}
 		}
 	}
@@ -1072,6 +1157,15 @@ func (s *Session) doSet(n *ast.SetStmt, sql string, args []any) (*mysql.Result, 
 	}
 	if acChanged {
 		s.autocommit = newAC
+	}
+	if pendingSess != "" {
+		s.sessIso = pendingSess
+	}
+	if pendingNext != "" {
+		if s.inTx {
+			return nil, mysql.NewError(1568, "Transaction characteristics can't be changed while a transaction is in progress")
+		}
+		s.nextIso = pendingNext
 	}
 	if err := s.refreshSQLMode(); err != nil {
 		return nil, err

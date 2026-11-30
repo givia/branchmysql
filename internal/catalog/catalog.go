@@ -255,6 +255,9 @@ type Branch struct {
 type Level struct {
 	Branch int64
 	Bound  int64
+	// Temp, when non-zero, is the reading transaction's own uncommitted
+	// revision, visible in addition to revisions <= Bound (snapshot reads).
+	Temp int64
 }
 
 // Catalog caches metadata loaded from the backend.

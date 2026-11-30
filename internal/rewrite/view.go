@@ -63,11 +63,22 @@ func (v *View) cols(alias string) []string {
 	return out
 }
 
+// revBound restricts alias's revisions to what level l may see ("" if all).
+func revBound(alias string, l catalog.Level) string {
+	if l.Bound == catalog.Unbounded {
+		return ""
+	}
+	if l.Temp != 0 {
+		return fmt.Sprintf("(%s.%s <= %d OR %s.%s = %d)", alias, q(catalog.ColRevision), l.Bound, alias, q(catalog.ColRevision), l.Temp)
+	}
+	return fmt.Sprintf("%s.%s <= %d", alias, q(catalog.ColRevision), l.Bound)
+}
+
 func levelFilter(alias string, l catalog.Level) string {
 	if l.Bound == catalog.Unbounded {
 		return fmt.Sprintf("%s.%s = %d", alias, q(catalog.ColBranch), l.Branch)
 	}
-	return fmt.Sprintf("(%s.%s = %d AND %s.%s <= %d)", alias, q(catalog.ColBranch), l.Branch, alias, q(catalog.ColRevision), l.Bound)
+	return fmt.Sprintf("(%s.%s = %d AND %s)", alias, q(catalog.ColBranch), l.Branch, revBound(alias, l))
 }
 
 // SQL renders the view as a SELECT statement.
@@ -109,7 +120,7 @@ func (v *View) latestSQL() string {
 		if l.Bound == catalog.Unbounded {
 			return ""
 		}
-		return fmt.Sprintf(" AND %s.%s <= %d", alias, rev, l.Bound)
+		return " AND " + revBound(alias, l)
 	}
 	var disj []string
 	for i, l := range v.Chain {
@@ -160,7 +171,7 @@ func (v *View) notExistsSQL() string {
 		}
 		fmt.Fprintf(&b, " AND `_bm_n`.%s > IF(`_bm_t`.%s = %d, `_bm_t`.%s, -1)", q(catalog.ColRevision), q(catalog.ColBranch), l.Branch, q(catalog.ColRevision))
 		if l.Bound != catalog.Unbounded {
-			fmt.Fprintf(&b, " AND `_bm_n`.%s <= %d", q(catalog.ColRevision), l.Bound)
+			b.WriteString(" AND " + revBound("`_bm_n`", l))
 		}
 		if j > 0 {
 			// Only candidates at level >= j can be beaten by level j.
@@ -211,7 +222,7 @@ func (v *View) pointSQL() string {
 			conds = append(conds, fmt.Sprintf("`_bm_t`.%s = %s", q(p), v.Point[k]))
 		}
 		if l.Bound != catalog.Unbounded {
-			conds = append(conds, fmt.Sprintf("`_bm_t`.%s <= %d", q(catalog.ColRevision), l.Bound))
+			conds = append(conds, revBound("`_bm_t`", l))
 		}
 		parts = append(parts, fmt.Sprintf("(SELECT %s, `_bm_t`.%s, `_bm_t`.%s AS `_bm_branch`, `_bm_t`.%s AS `_bm_rev`, %d AS `_bm_lvl` FROM %s AS `_bm_t` WHERE %s ORDER BY %s LIMIT 1)",
 			strings.Join(v.cols("`_bm_t`"), ", "), q(catalog.ColDeleted), q(catalog.ColBranch), q(catalog.ColRevision), i, q(t.Name), strings.Join(conds, " AND "), v.indexOrder("`_bm_t`")))

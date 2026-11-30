@@ -475,7 +475,6 @@ func TestUnsupportedIsExplicit(t *testing.T) {
 		"UPDATE customer SET id = 99 WHERE id = 1",
 		"SELECT * FROM customer c JOIN orders o ON o.customer_id = c.id FOR UPDATE",
 		"SELECT * FROM customer WHERE id = 1 FOR UPDATE NOWAIT",
-		"SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
 		"SET SESSION transaction_isolation = 'SERIALIZABLE'",
 		"ALTER TABLE customer DROP PRIMARY KEY",
 		"ALTER TABLE orders ADD CONSTRAINT fk FOREIGN KEY (customer_id) REFERENCES customer (id)",
@@ -1113,4 +1112,71 @@ func TestIntrospection(t *testing.T) {
 		"email_uq|UNIQUE", "PRIMARY|PRIMARY KEY", "fk_cust|FOREIGN KEY", "PRIMARY|PRIMARY KEY")
 	expect(t, rows(t, a, "SELECT CONSTRAINT_NAME, UNIQUE_CONSTRAINT_NAME, REFERENCED_TABLE_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = DATABASE()"),
 		"fk_cust|PRIMARY|customer")
+}
+
+func TestRepeatableRead(t *testing.T) {
+	e := newEnv(t, "bm_rr", defaultOpts(), shopSchema, "customer", "orders")
+	integ := e.conn(t, "")
+	mustExec(t, integ, "BRANCH CREATE A")
+	t1, t2 := e.conn(t, "A"), e.conn(t, "A")
+
+	// MySQL's default level, reported as the application expects.
+	expect(t, rows(t, t1, "SELECT @@transaction_isolation"), "REPEATABLE-READ")
+
+	// Consistent reads see the snapshot of the first read...
+	mustExec(t, t1, "BEGIN")
+	expect(t, rows(t, t1, "SELECT city FROM customer WHERE id = 1"), "Amsterdam")
+	mustExec(t, t2, "UPDATE customer SET city = 'Rotterdam' WHERE id = 1")
+	mustExec(t, t2, "INSERT INTO customer (id, name, city) VALUES (70, 'New', 'Amsterdam')")
+	expect(t, rows(t, t1, "SELECT city FROM customer WHERE id = 1"), "Amsterdam")
+	expect(t, rows(t, t1, "SELECT COUNT(*) FROM customer WHERE city = 'Amsterdam'"), "3") // no phantom
+	// ...locking reads and writes see the latest committed state (InnoDB's
+	// current read), and the transaction then sees its own change.
+	expect(t, rows(t, t1, "SELECT city FROM customer WHERE id = 1 FOR UPDATE"), "Rotterdam")
+	mustExec(t, t1, "UPDATE customer SET name = CONCAT(name, '!') WHERE id = 1")
+	expect(t, rows(t, t1, "SELECT name, city FROM customer WHERE id = 1"), "Alice!|Rotterdam")
+	expect(t, rows(t, t1, "SELECT COUNT(*) FROM customer WHERE city = 'Amsterdam'"), "2") // id 1 is its own row now
+	mustExec(t, t1, "COMMIT")
+	expect(t, rows(t, t1, "SELECT COUNT(*) FROM customer WHERE city = 'Amsterdam'"), "3")
+
+	// Lost updates stay impossible: writes read the latest committed value.
+	mustExec(t, t1, "BEGIN")
+	expect(t, rows(t, t1, "SELECT amount FROM orders WHERE id = 10"), "100")
+	mustExec(t, t2, "UPDATE orders SET amount = amount + 1 WHERE id = 10")
+	mustExec(t, t1, "UPDATE orders SET amount = amount + 10 WHERE id = 10")
+	mustExec(t, t1, "COMMIT")
+	expect(t, rows(t, t2, "SELECT amount FROM orders WHERE id = 10"), "111")
+
+	// WITH CONSISTENT SNAPSHOT pins at BEGIN.
+	mustExec(t, t1, "START TRANSACTION WITH CONSISTENT SNAPSHOT")
+	mustExec(t, t2, "UPDATE customer SET city = 'Later' WHERE id = 2")
+	expect(t, rows(t, t1, "SELECT city FROM customer WHERE id = 2"), "Amsterdam")
+	mustExec(t, t1, "COMMIT")
+
+	// READ COMMITTED: each read sees the latest committed state.
+	mustExec(t, t1, "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+	expect(t, rows(t, t1, "SELECT @@transaction_isolation"), "READ-COMMITTED")
+	mustExec(t, t1, "BEGIN")
+	expect(t, rows(t, t1, "SELECT city FROM customer WHERE id = 3"), "Utrecht")
+	mustExec(t, t2, "UPDATE customer SET city = 'Changed' WHERE id = 3")
+	expect(t, rows(t, t1, "SELECT city FROM customer WHERE id = 3"), "Changed")
+	mustExec(t, t1, "COMMIT")
+
+	// One-shot SET TRANSACTION applies to the next transaction only.
+	mustExec(t, t1, "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+	mustExec(t, t1, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+	mustExec(t, t1, "BEGIN")
+	expect(t, rows(t, t1, "SELECT city FROM customer WHERE id = 4"), "Delft")
+	mustExec(t, t2, "UPDATE customer SET city = 'Once' WHERE id = 4")
+	expect(t, rows(t, t1, "SELECT city FROM customer WHERE id = 4"), "Once")
+	mustExec(t, t1, "COMMIT")
+	mustExec(t, t1, "BEGIN")
+	expect(t, rows(t, t1, "SELECT city FROM customer WHERE id = 4"), "Once")
+	mustExec(t, t2, "UPDATE customer SET city = 'Twice' WHERE id = 4")
+	expect(t, rows(t, t1, "SELECT city FROM customer WHERE id = 4"), "Once")
+	mustExec(t, t1, "COMMIT")
+
+	// SERIALIZABLE is still refused explicitly.
+	_, err := t1.ExecContext(context.Background(), "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+	expectErr(t, err, 1235)
 }
