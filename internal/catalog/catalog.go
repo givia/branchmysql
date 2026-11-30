@@ -113,6 +113,7 @@ type ForeignKey struct {
 	Cols       []string // child columns
 	Parent     string
 	ParentCols []string // referenced columns: the parent's PK or a UNIQUE key
+	OnDelete   string   // RESTRICT (also NO ACTION), CASCADE or SET NULL
 }
 
 // Describe renders the constraint as MySQL does in FK error messages.
@@ -131,7 +132,11 @@ func (f *ForeignKey) Describe(db, child string) string {
 func encodeFKs(fks []*ForeignKey) string {
 	var parts []string
 	for _, f := range fks {
-		parts = append(parts, f.Name+":"+strings.Join(f.Cols, ",")+">"+f.Parent+":"+strings.Join(f.ParentCols, ","))
+		p := f.Name + ":" + strings.Join(f.Cols, ",") + ">" + f.Parent + ":" + strings.Join(f.ParentCols, ",")
+		if f.OnDelete != "" && f.OnDelete != "RESTRICT" {
+			p += "@" + f.OnDelete
+		}
+		parts = append(parts, p)
 	}
 	return strings.Join(parts, ";")
 }
@@ -144,8 +149,12 @@ func decodeFKs(s string) []*ForeignKey {
 			continue
 		}
 		name, cols, _ := strings.Cut(child, ":")
+		parent, rule, _ := strings.Cut(parent, "@")
+		if rule == "" {
+			rule = "RESTRICT"
+		}
 		ptab, pcols, _ := strings.Cut(parent, ":")
-		out = append(out, &ForeignKey{Name: name, Cols: strings.Split(cols, ","), Parent: ptab, ParentCols: strings.Split(pcols, ",")})
+		out = append(out, &ForeignKey{Name: name, Cols: strings.Split(cols, ","), Parent: ptab, ParentCols: strings.Split(pcols, ","), OnDelete: rule})
 	}
 	return out
 }
@@ -693,8 +702,12 @@ func (c *Catalog) ManageTables(conn *client.Conn, names []string) error {
 				if f.parentSchema != c.DB {
 					return unsupported(fmt.Sprintf("foreign key '%s' across databases", f.name))
 				}
-				if !(f.updRule == "RESTRICT" || f.updRule == "NO ACTION") || !(f.delRule == "RESTRICT" || f.delRule == "NO ACTION") {
-					return unsupported(fmt.Sprintf("foreign key '%s' with ON DELETE %s / ON UPDATE %s (only RESTRICT and NO ACTION are implemented)", f.name, f.delRule, f.updRule))
+				// ON UPDATE rules never fire: updating a referenced column of a
+				// branched table is refused.
+				switch f.delRule {
+				case "RESTRICT", "NO ACTION", "CASCADE", "SET NULL":
+				default:
+					return unsupported(fmt.Sprintf("foreign key '%s' with ON DELETE %s", f.name, f.delRule))
 				}
 				for _, t := range []string{f.child, f.parent} {
 					if !inScope(t) && !contains(missing, t) {
@@ -704,7 +717,11 @@ func (c *Catalog) ManageTables(conn *client.Conn, names []string) error {
 				k := f.child + "." + f.name
 				fk := byName[k]
 				if fk == nil {
-					fk = &ForeignKey{Name: f.name, Parent: f.parent}
+					rule := f.delRule
+					if rule == "NO ACTION" {
+						rule = "RESTRICT"
+					}
+					fk = &ForeignKey{Name: f.name, Parent: f.parent, OnDelete: rule}
 					byName[k] = fk
 					order = append(order, k)
 				}

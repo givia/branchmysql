@@ -1180,3 +1180,52 @@ func TestRepeatableRead(t *testing.T) {
 	_, err := t1.ExecContext(context.Background(), "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE")
 	expectErr(t, err, 1235)
 }
+
+func TestCascadingForeignKeys(t *testing.T) {
+	e := newEnv(t, "bm_cascade", defaultOpts(), []string{
+		`CREATE TABLE author (id INT PRIMARY KEY, name VARCHAR(20))`,
+		`CREATE TABLE book (id INT PRIMARY KEY, author_id INT NOT NULL,
+			FOREIGN KEY fk_author (author_id) REFERENCES author (id) ON DELETE CASCADE)`,
+		`CREATE TABLE chapter (id INT PRIMARY KEY, book_id INT NOT NULL,
+			CONSTRAINT fk_book FOREIGN KEY (book_id) REFERENCES book (id) ON DELETE CASCADE)`,
+		`CREATE TABLE review (id INT PRIMARY KEY, book_id INT NULL,
+			CONSTRAINT fk_review FOREIGN KEY (book_id) REFERENCES book (id) ON DELETE SET NULL)`,
+		`CREATE TABLE quote (id INT PRIMARY KEY, chapter_id INT NOT NULL,
+			CONSTRAINT fk_quote FOREIGN KEY (chapter_id) REFERENCES chapter (id))`,
+		`CREATE TABLE node (id INT PRIMARY KEY, parent_id INT NULL,
+			CONSTRAINT fk_parent FOREIGN KEY (parent_id) REFERENCES node (id) ON DELETE CASCADE)`,
+		`INSERT INTO author VALUES (1, 'Ann'), (2, 'Bob')`,
+		`INSERT INTO book VALUES (10, 1), (11, 1), (12, 2)`,
+		`INSERT INTO chapter VALUES (100, 10), (101, 10), (102, 11), (103, 12)`,
+		`INSERT INTO review VALUES (1000, 10), (1001, 12)`,
+		`INSERT INTO quote VALUES (5000, 103)`,
+		`INSERT INTO node VALUES (1, NULL), (2, 1), (3, 2), (4, 1), (5, NULL)`,
+	})
+	integ := e.conn(t, "")
+	mustExec(t, integ, "BRANCH MANAGE author book chapter review quote node")
+	mustExec(t, integ, "BRANCH CREATE A")
+	a := e.conn(t, "A")
+
+	// Deleting Ann cascades to her books and their chapters; reviews lose the book.
+	r := mustExec(t, a, "DELETE FROM author WHERE id = 1")
+	if n, _ := r.RowsAffected(); n != 1 {
+		t.Fatalf("affected %d (cascaded rows are not counted)", n)
+	}
+	expect(t, rows(t, a, "SELECT id FROM book"), "12")
+	expect(t, rows(t, a, "SELECT id FROM chapter"), "103")
+	expect(t, rows(t, a, "SELECT id, book_id FROM review ORDER BY id"), "1000|NULL", "1001|12")
+	expect(t, rows(t, integ, "SELECT COUNT(*) FROM chapter"), "4") // the root is untouched
+
+	// A RESTRICT deeper in the cascade blocks the whole statement.
+	_, err := a.ExecContext(context.Background(), "DELETE FROM author WHERE id = 2")
+	expectErr(t, err, 1451)
+	expect(t, rows(t, a, "SELECT COUNT(*) FROM book WHERE author_id = 2"), "1")
+	mustExec(t, a, "DELETE FROM quote")
+	mustExec(t, a, "DELETE FROM author WHERE id = 2")
+	expect(t, rows(t, a, "SELECT COUNT(*) FROM chapter"), "0")
+
+	// A self-referencing tree is removed subtree by subtree.
+	mustExec(t, a, "DELETE FROM node WHERE id = 1")
+	expect(t, rows(t, a, "SELECT id FROM node"), "5")
+	expect(t, rows(t, integ, "SELECT COUNT(*) FROM node"), "5")
+}

@@ -1265,11 +1265,20 @@ func (s *Session) checkChildFKs(x *rewrite.Ctx, t *catalog.Table, fks []*catalog
 	return nil
 }
 
-// checkParentFKs: rows this transaction deleted (tombstones) must not be
-// referenced by any visible child row.
+// checkParentFKs applies the foreign keys that reference rows this
+// transaction deleted (its tombstones): RESTRICT refuses while a visible child
+// references them; CASCADE deletes those children (and, recursively, theirs);
+// SET NULL clears their foreign-key columns.
 func (s *Session) checkParentFKs(x *rewrite.Ctx, t *catalog.Table) error {
+	return s.applyParentFKs(x, t, 0)
+}
+
+func (s *Session) applyParentFKs(x *rewrite.Ctx, t *catalog.Table, depth int) error {
 	if !s.fkChecks {
 		return nil
+	}
+	if depth > 15 {
+		return mysql.NewError(3008, "Foreign key cascade delete/update exceeds max depth of 15.")
 	}
 	const o = "`_bm_o`"
 	for _, ref := range s.p.cat.Children(t.Name) {
@@ -1286,17 +1295,101 @@ func (s *Session) checkParentFKs(x *rewrite.Ctx, t *catalog.Table) error {
 		for i, c := range ref.FK.Cols {
 			match = append(match, fmt.Sprintf("`_bm_c`.%s = %s.%s", q(c), o, q(ref.FK.ParentCols[i])))
 		}
-		_, bad, err := s.runCheck(x, fmt.Sprintf("SELECT 1 FROM %s WHERE %s AND EXISTS (SELECT 1 FROM %s AS `_bm_c` WHERE %s) LIMIT 1",
-			from, where, q(ref.Child.Name), strings.Join(match, " AND ")))
+		if ref.FK.OnDelete == "RESTRICT" {
+			_, bad, err := s.runCheck(x, fmt.Sprintf("SELECT 1 FROM %s WHERE %s AND EXISTS (SELECT 1 FROM %s AS `_bm_c` WHERE %s) LIMIT 1",
+				from, where, q(ref.Child.Name), strings.Join(match, " AND ")))
+			if err != nil {
+				return err
+			}
+			if bad {
+				return &mysql.MyError{Code: 1451, State: "23000", Message: "Cannot delete or update a parent row: a foreign key constraint fails (" + ref.FK.Describe(s.p.cat.DB, ref.Child.Name) + ")"}
+			}
+			continue
+		}
+		// CASCADE / SET NULL: the visible children referencing deleted rows.
+		child := ref.Child
+		var pk []string
+		for _, p := range child.PK {
+			pk = append(pk, "`_bm_c`."+q(p))
+		}
+		keys, err := s.queryKeysSkipping(x, fmt.Sprintf("SELECT %s FROM %s AS `_bm_c` WHERE EXISTS (SELECT 1 FROM %s WHERE %s AND %s)",
+			strings.Join(pk, ", "), q(child.Name), from, where, strings.Join(match, " AND ")), o)
 		if err != nil {
 			return err
 		}
-		if bad {
-			return &mysql.MyError{Code: 1451, State: "23000", Message: "Cannot delete or update a parent row: a foreign key constraint fails (" + ref.FK.Describe(s.p.cat.DB, ref.Child.Name) + ")"}
+		if len(keys) == 0 {
+			continue
+		}
+		if err := s.lockKeys(child, keys); err != nil {
+			return err
+		}
+		s.txWrites[child.Name] = child
+		if err := s.copyUp(x, child, child.Name, keys, ""); err != nil {
+			return err
+		}
+		set := fmt.Sprintf("%s.%s = 1", q(child.Name), q(catalog.ColDeleted))
+		if ref.FK.OnDelete == "SET NULL" {
+			var sets []string
+			for _, c := range ref.FK.Cols {
+				sets = append(sets, fmt.Sprintf("%s.%s = NULL", q(child.Name), q(c)))
+			}
+			set = strings.Join(sets, ", ")
+		}
+		if _, err := s.nativeOnOwnRows(x, child, child.Name, "", set, keys, "", "", ""); err != nil {
+			return err
+		}
+		if ref.FK.OnDelete == "CASCADE" {
+			if err := s.applyParentFKs(x, child, depth+1); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
+
+// queryKeysSkipping runs a generated key query in which the table source
+// aliased skip stays physical.
+func (s *Session) queryKeysSkipping(x *rewrite.Ctx, sql, skip string) ([]key, error) {
+	st, err := x.ParseOne(sql)
+	if err != nil {
+		return nil, fmt.Errorf("internal: %w (%s)", err, sql)
+	}
+	var keep []*ast.TableSource
+	st.Accept(&tsFinder{alias: strings.Trim(skip, "`"), found: &keep})
+	if _, err := x.Rewrite(st, keep...); err != nil {
+		return nil, err
+	}
+	out, err := x.Restore(st)
+	if err != nil {
+		return nil, err
+	}
+	r, err := s.exec(out, false)
+	if err != nil {
+		return nil, err
+	}
+	var keys []key
+	for i := 0; i < r.RowNumber(); i++ {
+		k := make(key, r.ColumnNumber())
+		for j := range k {
+			k[j], _ = r.GetString(i, j)
+		}
+		keys = append(keys, k)
+	}
+	return keys, nil
+}
+
+type tsFinder struct {
+	alias string
+	found *[]*ast.TableSource
+}
+
+func (f *tsFinder) Enter(n ast.Node) (ast.Node, bool) {
+	if ts, ok := n.(*ast.TableSource); ok && strings.EqualFold(ts.AsName.O, f.alias) {
+		*f.found = append(*f.found, ts)
+	}
+	return n, false
+}
+func (f *tsFinder) Leave(n ast.Node) (ast.Node, bool) { return n, true }
 
 // ---------------------------------------------------------------------------
 // Multi-table UPDATE / DELETE
