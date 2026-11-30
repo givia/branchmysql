@@ -63,7 +63,8 @@ type Session struct {
 	txIso   string // level of the open transaction
 	snapRev int64  // pinned snapshot revision of the own branch, -1 = none
 
-	lockWaitTimeout int64 // @@innodb_lock_wait_timeout, for predicate-lock waits
+	lockWaitTimeout int64           // @@innodb_lock_wait_timeout, for predicate-lock waits
+	serialLocked    map[string]bool // SERIALIZABLE: tables range-locked by this transaction
 
 	// Warnings of the user's statement when the proxy ran statements of its
 	// own after it (COMMIT, checks, ALTER for auto-manage): MySQL's
@@ -144,13 +145,7 @@ func (s *Session) init(c *server.Conn) error {
 	if r, err := be.Execute("SELECT @@SESSION.transaction_isolation"); err == nil {
 		s.sessIso, _ = r.GetString(0, 0)
 	}
-	if s.sessIso == "SERIALIZABLE" {
-		// Not provided: run such sessions at REPEATABLE READ.
-		if _, err := be.Execute("SET SESSION transaction_isolation = 'REPEATABLE-READ'"); err != nil {
-			return err
-		}
-		s.sessIso = "REPEATABLE-READ"
-	}
+
 	// The connection collation the client asked for in its handshake.
 	if coll, err := charset.GetCollationByID(int(c.Charset())); err == nil {
 		if _, err := be.Execute(fmt.Sprintf("SET NAMES %s COLLATE %s", coll.CharsetName, coll.Name)); err != nil {
@@ -550,6 +545,21 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 	case *ast.SelectStmt, *ast.SetOprStmt:
 		if err := s.implicitBegin(); err != nil {
 			return nil, err
+		}
+		// SERIALIZABLE: inside a transaction a plain SELECT is a locking
+		// read (FOR SHARE), as in InnoDB.
+		if s.inTx && s.txIso == "SERIALIZABLE" && s.asOf < 0 {
+			sel, single := st.(*ast.SelectStmt)
+			if single && (sel.LockInfo == nil || sel.LockInfo.LockType == ast.SelectLockNone) && sel.From != nil {
+				if _, tn := tableSourceOf(sel.From); tn != nil && x.ManagedTable(tn) != nil && !hasSubquery(sel) {
+					sel.LockInfo = &ast.SelectLockInfo{LockType: ast.SelectLockForShare}
+				}
+			}
+			if !single || sel.LockInfo == nil || sel.LockInfo.LockType == ast.SelectLockNone {
+				if err := s.serializableRead(x, st); err != nil {
+					return nil, err
+				}
+			}
 		}
 		// Locking reads (FOR UPDATE/SHARE) read the latest committed state,
 		// plain reads the transaction's snapshot, as in InnoDB.
@@ -1103,6 +1113,7 @@ func (s *Session) startTx() {
 }
 
 func (s *Session) endTx() {
+	s.serialLocked = nil
 	s.inTx = false
 	s.txWrites = nil
 	s.snapRev = -1
@@ -1269,8 +1280,6 @@ func (s *Session) doSet(n *ast.SetStmt, sql string, args []any) (*mysql.Result, 
 			switch {
 			case !ok:
 				return nil, rewrite.Unsupported("SET transaction isolation to a non-constant value")
-			case lvl == "SERIALIZABLE":
-				return nil, rewrite.Unsupported("transaction isolation level SERIALIZABLE (BranchMySQL provides READ UNCOMMITTED, READ COMMITTED and REPEATABLE READ)")
 			case strings.HasSuffix(name, "one_shot"):
 				pendingNext = lvl
 			case !va.IsGlobal:

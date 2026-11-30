@@ -162,7 +162,7 @@ func (r *predRegistry) endWait(s *Session) {
 // rangeLocking reports whether statements take predicate locks: inside a
 // REPEATABLE READ transaction, as InnoDB takes gap locks only there.
 func (s *Session) rangeLocking() bool {
-	return s.inTx && s.txIso == "REPEATABLE-READ" && s.asOf < 0
+	return s.inTx && (s.txIso == "REPEATABLE-READ" || s.txIso == "SERIALIZABLE") && s.asOf < 0
 }
 
 var errDeadlock = &mysql.MyError{Code: mysql.ER_LOCK_DEADLOCK, State: "40001", Message: "Deadlock found when trying to get lock; try restarting transaction"}
@@ -266,9 +266,10 @@ func (s *Session) predicateConflict() (*predLock, error) {
 	for _, t := range s.txWrites {
 		for _, l := range s.p.preds.others(s, t.Name, s.branch.ID) {
 			a := q(l.alias)
-			sql := fmt.Sprintf("SELECT 1 FROM %s AS %s WHERE %s.%s = %d AND %s.%s = %d AND %s.%s = 0 AND (%s) LIMIT 1",
-				q(t.Name), a, a, q(catalog.ColBranch), s.branch.ID, a, q(catalog.ColRevision), s.txTemp,
-				a, q(catalog.ColDeleted), l.where)
+			// Tombstones count too: a deleted row's tombstone carries its
+			// values, so deleting a row inside a locked range waits as well.
+			sql := fmt.Sprintf("SELECT 1 FROM %s AS %s WHERE %s.%s = %d AND %s.%s = %d AND (%s) LIMIT 1",
+				q(t.Name), a, a, q(catalog.ColBranch), s.branch.ID, a, q(catalog.ColRevision), s.txTemp, l.where)
 			_, hit, err := s.runCheck(x, sql)
 			if err != nil {
 				return nil, err
@@ -279,4 +280,25 @@ func (s *Session) predicateConflict() (*predLock, error) {
 		}
 	}
 	return nil, nil
+}
+
+// serializableRead implements SERIALIZABLE's "plain SELECT is SELECT ... FOR
+// SHARE" for reads that aren't a single-table locking read: every branched
+// table the statement reads gets a whole-table range lock in the branch for
+// the rest of the transaction (conservative, but no write skew).
+func (s *Session) serializableRead(x *rewrite.Ctx, st ast.Node) error {
+	if s.serialLocked == nil {
+		s.serialLocked = map[string]bool{}
+	}
+	for _, tn := range rewrite.TableNames(st) {
+		t := x.ManagedTable(tn)
+		if t == nil || s.serialLocked[t.Name] {
+			continue
+		}
+		if err := s.lockRange(t, "_bm_any", nil, x); err != nil {
+			return err
+		}
+		s.serialLocked[t.Name] = true
+	}
+	return nil
 }

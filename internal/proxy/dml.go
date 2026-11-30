@@ -126,6 +126,47 @@ func (s *Session) lockKeys(t *catalog.Table, keys []key) error {
 	return nil
 }
 
+// lockKeysShared takes shared locks (FOR SHARE): lock records are created,
+// if missing, on a separate autocommit connection (an INSERT inside the
+// transaction would lock them exclusively), then read FOR SHARE. A record
+// purged in between is created again.
+func (s *Session) lockKeysShared(t *catalog.Table, keys []key) error {
+	seen := map[string]bool{}
+	var enc []string
+	for _, k := range keys {
+		h := hex.EncodeToString(lockKey(k))
+		if !seen[h] {
+			seen[h] = true
+			enc = append(enc, h)
+		}
+	}
+	sort.Strings(enc)
+	for i := 0; i < len(enc); i += 500 {
+		chunk := enc[i:min(i+500, len(enc))]
+		for attempt := 0; ; attempt++ {
+			var vals, ks []string
+			for _, h := range chunk {
+				vals = append(vals, fmt.Sprintf("(%d, %d, X'%s')", t.ID, s.branch.ID, h))
+				ks = append(ks, "X'"+h+"'")
+			}
+			if err := s.p.sideExec(fmt.Sprintf("INSERT IGNORE INTO %s (table_id, branch_id, lock_key) VALUES %s",
+				s.p.cat.T(catalog.LocksTable), strings.Join(vals, ", "))); err != nil {
+				return err
+			}
+			r, err := s.exec(fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE table_id = %d AND branch_id = %d AND lock_key IN (%s) FOR SHARE",
+				s.p.cat.T(catalog.LocksTable), t.ID, s.branch.ID, strings.Join(ks, ", ")), false)
+			if err != nil {
+				return err
+			}
+			n, _ := r.GetInt(0, 0)
+			if int(n) == len(chunk) || attempt >= 5 {
+				break
+			}
+		}
+	}
+	return nil
+}
+
 func restoreOpt(x *rewrite.Ctx, prefix string, n ast.Node) (string, error) {
 	if n == nil || reflect.ValueOf(n).IsNil() {
 		return "", nil
@@ -294,7 +335,11 @@ func (s *Session) lockForSelect(x *rewrite.Ctx, sel *ast.SelectStmt, t *catalog.
 	if point != nil {
 		keys = append(keys, point)
 	}
-	if err := s.lockKeys(t, keys); err != nil {
+	lock := s.lockKeys
+	if sel.LockInfo.LockType == ast.SelectLockForShare {
+		lock = s.lockKeysShared
+	}
+	if err := lock(t, keys); err != nil {
 		return err
 	}
 	// In REPEATABLE READ the range stays locked (gap/next-key locks); a

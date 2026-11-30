@@ -480,7 +480,6 @@ func TestUnsupportedIsExplicit(t *testing.T) {
 	for _, q := range []string{
 		"SELECT * FROM customer c JOIN orders o ON o.customer_id = c.id FOR UPDATE",
 		"SELECT * FROM customer WHERE id = 1 FOR UPDATE NOWAIT",
-		"SET SESSION transaction_isolation = 'SERIALIZABLE'",
 		"ALTER TABLE customer DROP PRIMARY KEY",
 		"ALTER TABLE orders ADD CONSTRAINT fk FOREIGN KEY (customer_id) REFERENCES customer (id)",
 		"ALTER TABLE customer ADD COLUMN branch_id INT",
@@ -1180,9 +1179,89 @@ func TestRepeatableRead(t *testing.T) {
 	expect(t, rows(t, t1, "SELECT city FROM customer WHERE id = 4"), "Once")
 	mustExec(t, t1, "COMMIT")
 
-	// SERIALIZABLE is still refused explicitly.
-	_, err := t1.ExecContext(context.Background(), "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE")
-	expectErr(t, err, 1235)
+}
+
+func TestSerializable(t *testing.T) {
+	e := newEnv(t, "bm_serial", defaultOpts(), shopSchema, "customer", "orders")
+	ctx := context.Background()
+	integ := e.conn(t, "")
+	mustExec(t, integ, "BRANCH CREATE A")
+	t1, t2, t3 := e.conn(t, "A"), e.conn(t, "A"), e.conn(t, "A")
+	for _, c := range []*sql.Conn{t1, t2} {
+		mustExec(t, c, "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+	}
+	expect(t, rows(t, t1, "SELECT @@transaction_isolation"), "SERIALIZABLE")
+	run := func(c *sql.Conn, q string) chan error {
+		ch := make(chan error, 1)
+		go func() {
+			_, err := c.ExecContext(ctx, q)
+			ch <- err
+		}()
+		return ch
+	}
+	waits := func(ch chan error) bool {
+		select {
+		case err := <-ch:
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			return false
+		case <-time.After(600 * time.Millisecond):
+			return true
+		}
+	}
+
+	// A plain read inside a transaction locks what it read: a writer of
+	// those rows waits for the reader's commit.
+	mustExec(t, t1, "BEGIN")
+	expect(t, rows(t, t1, "SELECT id FROM customer WHERE city = 'Amsterdam'"), "1", "2", "5")
+	ins := run(t3, "INSERT INTO customer (id, name, city) VALUES (90, 'Phantom', 'Amsterdam')")
+	if !waits(ins) {
+		t.Fatal("insert into a range read under SERIALIZABLE did not wait")
+	}
+	mustExec(t, t1, "COMMIT")
+	if err := <-ins; err != nil {
+		t.Fatal(err)
+	}
+
+	// Joins and aggregates lock the tables they read.
+	mustExec(t, t1, "BEGIN")
+	expect(t, rows(t, t1, "SELECT COUNT(*) FROM customer c JOIN orders o ON o.customer_id = c.id"), "4")
+	up := run(t3, "UPDATE orders SET amount = amount + 1 WHERE id = 10")
+	if !waits(up) {
+		t.Fatal("update of a table read under SERIALIZABLE did not wait")
+	}
+	mustExec(t, t1, "COMMIT")
+	if err := <-up; err != nil {
+		t.Fatal(err)
+	}
+
+	// Write skew is impossible: both read the range, both insert into it;
+	// one of them is chosen as the deadlock victim.
+	mustExec(t, t1, "BEGIN")
+	mustExec(t, t2, "BEGIN")
+	expect(t, rows(t, t1, "SELECT COUNT(*) FROM customer WHERE city = 'Delft'"), "1")
+	expect(t, rows(t, t2, "SELECT COUNT(*) FROM customer WHERE city = 'Delft'"), "1")
+	a := run(t1, "INSERT INTO customer (id, name, city) VALUES (91, 'One', 'Delft')")
+	time.Sleep(300 * time.Millisecond)
+	_, errB := t2.ExecContext(ctx, "INSERT INTO customer (id, name, city) VALUES (92, 'Two', 'Delft')")
+	errA := <-a
+	if (errA == nil) == (errB == nil) {
+		t.Fatalf("want exactly one deadlock victim, got %v / %v", errA, errB)
+	}
+	if errA != nil {
+		expectErr(t, errA, 1213)
+		mustExec(t, t2, "COMMIT")
+		_, _ = t1.ExecContext(ctx, "ROLLBACK")
+	} else {
+		expectErr(t, errB, 1213)
+		mustExec(t, t1, "COMMIT")
+		_, _ = t2.ExecContext(ctx, "ROLLBACK")
+	}
+	expect(t, rows(t, t3, "SELECT COUNT(*) FROM customer WHERE city = 'Delft'"), "2")
+
+	// Outside a transaction (autocommit) reads stay non-locking.
+	expect(t, rows(t, t1, "SELECT COUNT(*) FROM customer"), "7")
 }
 
 func TestCascadingForeignKeys(t *testing.T) {

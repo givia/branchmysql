@@ -71,6 +71,7 @@ type Proxy struct {
 	preds      *predRegistry
 	purgeEvery time.Duration
 	started    sync.Once
+	side       chan *client.Conn // autocommit connections for lock-record creation
 }
 
 // New connects to the backend, bootstraps metadata and prepares the server.
@@ -119,7 +120,7 @@ func New(cfg Config) (*Proxy, error) {
 	if purge <= 0 {
 		purge = time.Minute
 	}
-	return &Proxy{cfg: cfg, cat: cat, srv: srv, preds: newPredRegistry(), purgeEvery: purge}, nil
+	return &Proxy{cfg: cfg, cat: cat, srv: srv, preds: newPredRegistry(), purgeEvery: purge, side: make(chan *client.Conn, 8)}, nil
 }
 
 // Catalog exposes the metadata cache (used by tests and tools).
