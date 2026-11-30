@@ -1,0 +1,28 @@
+# Local development: MySQL 8.4 backend + BranchMySQL proxy.
+#   docker compose up -d --build
+#   mysql -h127.0.0.1 -P3307 -uapp -papp app                 # root branch (integration)
+#   mysql -h127.0.0.1 -P3307 -u'app+feature' -papp app       # branch "feature"
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: app
+    command: ["--innodb-buffer-pool-size=512M", "--skip-log-bin"]
+    ports: ["127.0.0.1:13306:3306"]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-proot"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+  proxy:
+    build: .
+    depends_on:
+      mysql: { condition: service_healthy }
+    environment:
+      BM_BACKEND: mysql:3306
+      BM_BACKEND_USER: root
+      BM_BACKEND_PASSWORD: root
+      BM_DB: app
+      BM_USERS: app:app
+    ports: ["127.0.0.1:3307:3307"]

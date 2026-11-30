@@ -1,0 +1,996 @@
+package proxy
+
+import (
+	"errors"
+	"fmt"
+	"log"
+	"regexp"
+	"runtime/debug"
+	"sync/atomic"
+	"time"
+	"strings"
+
+	"github.com/go-mysql-org/go-mysql/client"
+	"github.com/go-mysql-org/go-mysql/mysql"
+	"github.com/go-mysql-org/go-mysql/server"
+	pkgerrors "github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/parser/charset"
+	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	pmysql "github.com/pingcap/tidb/pkg/parser/mysql"
+	_ "github.com/pingcap/tidb/pkg/parser/test_driver"
+
+	"github.com/givia/mysqlcow/internal/catalog"
+	"github.com/givia/mysqlcow/internal/rewrite"
+)
+
+// Session is one client connection. Each session owns exactly one backend
+// connection for its whole life, so transactions, session variables, temporary
+// tables and LAST_INSERT_ID() are naturally pinned.
+type Session struct {
+	p    *Proxy
+	conn *server.Conn
+	be   *client.Conn
+
+	db     string
+	branch *catalog.Branch
+	asOf   int64 // -1: live; otherwise read-only view of the branch at that revision
+	chain  []catalog.Level
+	opts   rewrite.Options
+
+	parser      *parser.Parser
+	noBackslash bool
+
+	autocommit bool
+	inTx       bool
+	txSeq      int64
+	txTemp     int64
+	txWrites   map[string]*catalog.Table
+	beConnID   int64
+
+	multiStmts  bool         // client enabled multi-statement queries
+	broken      bool         // backend connection lost: close the client too
+	busy        atomic.Bool  // a command is being handled
+	lastActive  atomic.Int64 // unix nanos of the last command
+	waitTimeout atomic.Int64 // session wait_timeout in seconds
+}
+
+// reapIdle closes the client connection after wait_timeout seconds of
+// inactivity, like MySQL does.
+func (s *Session) reapIdle(c *server.Conn, done <-chan struct{}) {
+	t := time.NewTicker(250 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-t.C:
+			wt := s.waitTimeout.Load()
+			idle := time.Since(time.Unix(0, s.lastActive.Load()))
+			if wt > 0 && !s.busy.Load() && idle > time.Duration(wt)*time.Second {
+				s.logf("closing connection idle for %v (wait_timeout %ds)", idle.Round(time.Second), wt)
+				c.Close()
+				return
+			}
+		}
+	}
+}
+
+func (s *Session) touch() { s.lastActive.Store(time.Now().UnixNano()) }
+
+func newSession(p *Proxy) *Session {
+	return &Session{p: p, parser: parser.New(), asOf: -1, opts: p.cfg.Rewrite, autocommit: true}
+}
+
+func (s *Session) logf(format string, args ...any) {
+	if s.p.cfg.Verbose {
+		log.Printf("[conn %d] "+format, append([]any{s.beConnID}, args...)...)
+	}
+}
+
+// init runs after successful authentication, before the client gets OK.
+func (s *Session) init(c *server.Conn) error {
+	s.conn = c
+	_, branchName := splitUser(c.GetUser())
+	if branchName == "" {
+		branchName = s.p.cfg.DefaultBranch
+	}
+	s.touch()
+	s.multiStmts = c.HasCapability(mysql.CLIENT_MULTI_STATEMENTS)
+	foundRows := c.HasCapability(mysql.CLIENT_FOUND_ROWS)
+	clientTLS := c.HasCapability(mysql.CLIENT_SSL)
+	attrs := c.Attributes()
+	be, err := client.Connect(s.p.cfg.BackendAddr, s.p.cfg.BackendUser, s.p.cfg.BackendPassword, s.db, func(bc *client.Conn) error {
+		// Pass the application's connection attributes on (visible in
+		// performance_schema.session_connect_attrs on the backend).
+		bc.SetAttributes(attrs)
+		if clientTLS {
+			// Encrypted client => encrypted backend leg too. The backend's
+			// certificate is not verified (MySQL's auto-generated ones are
+			// self-signed); deployments should configure a CA.
+			bc.UseSSL(true)
+		}
+		if foundRows {
+			return bc.SetCapability(mysql.CLIENT_FOUND_ROWS)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	s.be = be
+	if _, err := be.Execute("SET SESSION transaction_isolation = 'READ-COMMITTED'"); err != nil {
+		return err
+	}
+	// The connection collation the client asked for in its handshake.
+	if coll, err := charset.GetCollationByID(int(c.Charset())); err == nil {
+		if _, err := be.Execute(fmt.Sprintf("SET NAMES %s COLLATE %s", coll.CharsetName, coll.Name)); err != nil {
+			return err
+		}
+	}
+	// Interactive clients get interactive_timeout as wait_timeout, as in MySQL.
+	if c.HasCapability(mysql.CLIENT_INTERACTIVE) {
+		if _, err := be.Execute("SET SESSION wait_timeout = @@GLOBAL.interactive_timeout"); err != nil {
+			return err
+		}
+	}
+	r, err := be.Execute("SELECT CONNECTION_ID()")
+	if err != nil {
+		return err
+	}
+	s.beConnID, _ = r.GetInt(0, 0)
+	if err := s.refreshSQLMode(); err != nil {
+		return err
+	}
+	b, err := s.p.cat.Branch(be, branchName)
+	if err != nil {
+		return err
+	}
+	if err := s.setBranch(b, -1); err != nil {
+		return err
+	}
+	s.updateStatus()
+	return nil
+}
+
+func (s *Session) close() {
+	if s.be != nil {
+		if s.inTx {
+			_, _ = s.be.Execute("ROLLBACK")
+		}
+		_ = s.be.Close()
+	}
+}
+
+func (s *Session) setBranch(b *catalog.Branch, asOf int64) error {
+	bound := catalog.Unbounded
+	if asOf >= 0 {
+		bound = asOf
+	}
+	chain, err := s.p.cat.Chain(b, bound)
+	if err != nil {
+		return err
+	}
+	s.branch, s.asOf, s.chain = b, asOf, chain
+	return nil
+}
+
+func (s *Session) refreshSQLMode() error {
+	r, err := s.be.Execute("SELECT @@SESSION.sql_mode, @@SESSION.wait_timeout")
+	if err != nil {
+		return err
+	}
+	modeStr, _ := r.GetString(0, 0)
+	wt, _ := r.GetInt(0, 1)
+	s.waitTimeout.Store(wt)
+	var mode pmysql.SQLMode
+	s.noBackslash = false
+	for _, m := range strings.Split(modeStr, ",") {
+		if m == "" {
+			continue
+		}
+		if m == "NO_BACKSLASH_ESCAPES" {
+			s.noBackslash = true
+		}
+		if v, err := pmysql.GetSQLMode(m); err == nil {
+			mode |= v
+		}
+	}
+	s.parser.SetSQLMode(mode)
+	return nil
+}
+
+func (s *Session) ctx() *rewrite.Ctx {
+	return &rewrite.Ctx{Cat: s.p.cat, CurrentDB: s.db, Chain: s.chain, Opts: s.opts, Parser: s.parser, NoBackslash: s.noBackslash}
+}
+
+func (s *Session) updateStatus() {
+	if s.conn == nil {
+		return
+	}
+	if s.autocommit {
+		s.conn.SetStatus(mysql.SERVER_STATUS_AUTOCOMMIT)
+	} else {
+		s.conn.UnsetStatus(mysql.SERVER_STATUS_AUTOCOMMIT)
+	}
+	if s.inTx {
+		s.conn.SetStatus(mysql.SERVER_STATUS_IN_TRANS)
+	} else {
+		s.conn.UnsetStatus(mysql.SERVER_STATUS_IN_TRANS)
+	}
+	// Drivers that escape parameters themselves read this flag.
+	if s.noBackslash {
+		s.conn.SetStatus(mysql.SERVER_STATUS_NO_BACKSLASH_ESCAPED)
+	} else {
+		s.conn.UnsetStatus(mysql.SERVER_STATUS_NO_BACKSLASH_ESCAPED)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// server.Handler
+
+func (s *Session) UseDB(db string) error {
+	if s.be == nil { // during handshake, before the backend exists
+		s.db = db
+		return nil
+	}
+	if err := s.be.UseDB(db); err != nil {
+		return err
+	}
+	s.db = db
+	return nil
+}
+
+func (s *Session) HandleQuery(query string) (*mysql.Result, error) {
+	return s.handle(query, nil, false)
+}
+
+// HandleMultiQuery answers COM_QUERY. With multi-statements enabled by the
+// client, each statement runs through the normal path in order; execution
+// stops at the first error, whose packet follows the results so far (as in
+// MySQL).
+func (s *Session) HandleMultiQuery(query string) any {
+	single := func() any {
+		r, err := s.HandleQuery(query)
+		if err != nil {
+			return err
+		}
+		return r
+	}
+	if !s.multiStmts || isAdmin(query) {
+		return single()
+	}
+	stmts, _, err := s.parser.Parse(query, "", "")
+	if err != nil || len(stmts) <= 1 {
+		return single()
+	}
+	m := &server.MultiResult{}
+	for _, st := range stmts {
+		r, err := s.handle(st.Text(), nil, false)
+		if err != nil {
+			m.Err = err
+			break
+		}
+		r.Status = s.statusFlags()
+		m.Results = append(m.Results, r)
+		if s.broken {
+			break
+		}
+	}
+	if len(m.Results) == 0 {
+		return m.Err
+	}
+	return m
+}
+
+func (s *Session) statusFlags() uint16 {
+	var f uint16
+	if s.autocommit {
+		f |= mysql.SERVER_STATUS_AUTOCOMMIT
+	}
+	if s.inTx {
+		f |= mysql.SERVER_STATUS_IN_TRANS
+	}
+	if s.noBackslash {
+		f |= mysql.SERVER_STATUS_NO_BACKSLASH_ESCAPED
+	}
+	return f
+}
+
+func (s *Session) HandleFieldList(table, wildcard string) ([]*mysql.Field, error) {
+	fs, err := s.be.FieldList(table, wildcard)
+	if err != nil {
+		return nil, err
+	}
+	if s.db == s.p.cat.DB && s.p.cat.Table(table) != nil {
+		var out []*mysql.Field
+		for _, f := range fs {
+			if !catalog.IsMetaColumn(string(f.Name)) {
+				out = append(out, f)
+			}
+		}
+		fs = out
+	}
+	return fs, nil
+}
+
+type prepared struct{ params int }
+
+func (s *Session) HandleStmtPrepare(query string) (int, int, any, error) {
+	if isAdmin(query) {
+		return 0, 0, nil, rewrite.Unsupported("BRANCH commands as prepared statements")
+	}
+	stmts, _, err := s.parser.Parse(query, "", "")
+	if err != nil {
+		return 0, 0, nil, mysql.NewError(mysql.ER_PARSE_ERROR, fmt.Sprintf("BranchMySQL could not parse statement: %v", err))
+	}
+	if len(stmts) != 1 {
+		return 0, 0, nil, rewrite.Unsupported("multiple statements in one prepared statement")
+	}
+	n := rewrite.CountParams(stmts[0])
+	return n, 0, &prepared{params: n}, nil
+}
+
+func (s *Session) HandleStmtExecute(_ any, query string, args []any) (*mysql.Result, error) {
+	conv, err := convertArgs(args)
+	if err != nil {
+		return nil, err
+	}
+	if conv == nil {
+		conv = []any{}
+	}
+	return s.handle(query, conv, true)
+}
+
+func (s *Session) HandleStmtClose(any) error { return nil }
+
+func (s *Session) HandleOtherCommand(cmd byte, data []byte) error {
+	switch cmd {
+	case mysql.COM_SET_OPTION:
+		// MYSQL_OPTION_MULTI_STATEMENTS_ON = 0, _OFF = 1
+		if len(data) >= 2 {
+			s.multiStmts = data[0] == 0
+		}
+		return nil
+	case mysql.COM_RESET_CONNECTION:
+		if s.inTx {
+			if _, err := s.rollbackTx(); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return mysql.NewError(mysql.ER_UNKNOWN_COM_ERROR, fmt.Sprintf("BranchMySQL: command %d not supported", cmd))
+}
+
+// ---------------------------------------------------------------------------
+// Statement dispatch
+
+// handle runs one statement. args is nil for COM_QUERY and non-nil (possibly
+// empty) for COM_STMT_EXECUTE; binary selects the binary row protocol.
+func (s *Session) handle(sql string, args []any, binary bool) (r *mysql.Result, err error) {
+	s.busy.Store(true)
+	defer func() { s.touch(); s.busy.Store(false) }()
+	defer func() {
+		if p := recover(); p != nil {
+			log.Printf("panic handling %q: %v\n%s", sql, p, debug.Stack())
+			err = mysql.NewError(mysql.ER_UNKNOWN_ERROR, fmt.Sprintf("BranchMySQL internal error: %v", p))
+			if s.inTx {
+				_, _ = s.rollbackTx()
+			}
+			s.updateStatus()
+		}
+	}()
+	r, err = s.handle0(sql, args, binary)
+	if err != nil {
+		err = unwrapMyError(err)
+		var me *mysql.MyError
+		if !errors.As(err, &me) && s.backendDead(err) {
+			// The backend connection is gone (network error, server closed
+			// it): close the client connection as MySQL would.
+			s.broken = true
+		}
+		s.afterError(err)
+		s.updateStatus()
+		s.logf("ERR %v :: %s", err, sql)
+		return nil, err
+	}
+	if r == nil {
+		r = &mysql.Result{}
+	}
+	r.Status = 0
+	s.conn.SetWarnings(r.Warnings)
+	s.updateStatus()
+	return r, nil
+}
+
+func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, error) {
+	if isAdmin(sql) {
+		if args != nil {
+			return nil, rewrite.Unsupported("BRANCH commands as prepared statements")
+		}
+		return s.admin(sql)
+	}
+	stmts, _, err := s.parser.Parse(sql, "", "")
+	if err != nil {
+		// The parser does not know every MySQL construct. Statements it cannot
+		// parse are passed through only if they cannot touch branched tables.
+		if s.mentionsManaged(sql) {
+			if r, ok, xerr := s.explainVariant(sql, args, binary); ok {
+				return r, xerr
+			}
+			return nil, rewrite.Unsupported(fmt.Sprintf("this statement on branched tables (parser: %v)", err))
+		}
+		return s.passthrough(sql, args, binary)
+	}
+	if len(stmts) == 0 { // only comments or whitespace: let MySQL answer
+		return s.passthrough(sql, args, binary)
+	}
+	if len(stmts) > 1 {
+		// Multi-statements not enabled by the client: MySQL answers with a
+		// syntax error and executes nothing. The backend connection never
+		// enables them, so sending the text there produces exactly that.
+		return s.be.Execute(sql)
+	}
+	st := stmts[0]
+	if args != nil {
+		if err := rewrite.BindParams(st, args); err != nil {
+			return nil, err
+		}
+	}
+	x := s.ctx()
+	switch n := st.(type) {
+	case *ast.SelectStmt, *ast.SetOprStmt:
+		if err := s.implicitBegin(); err != nil {
+			return nil, err
+		}
+		return s.doSelect(x, st, sql, args, binary)
+	case *ast.InsertStmt:
+		if err := s.implicitBegin(); err != nil {
+			return nil, err
+		}
+		if t := s.insertTarget(x, n); t != nil {
+			return s.doInsert(x, n, t)
+		}
+		return s.generic(x, st, sql, args, false)
+	case *ast.UpdateStmt:
+		if err := s.implicitBegin(); err != nil {
+			return nil, err
+		}
+		return s.doUpdate(x, n, sql, args)
+	case *ast.DeleteStmt:
+		if err := s.implicitBegin(); err != nil {
+			return nil, err
+		}
+		return s.doDelete(x, n, sql, args)
+	case *ast.ExplainStmt:
+		switch n.Stmt.(type) {
+		case *ast.SelectStmt, *ast.SetOprStmt, *ast.ShowStmt:
+			return s.generic(x, st, sql, args, binary)
+		}
+		if s.touchesManaged(x, st) {
+			return nil, rewrite.Unsupported("EXPLAIN of data-modifying statements on branched tables")
+		}
+		return s.passthrough(sql, args, binary)
+	case *ast.BeginStmt:
+		if n.AsOf != nil || n.CausalConsistencyOnly {
+			return nil, rewrite.Unsupported("this START TRANSACTION variant")
+		}
+		if s.inTx {
+			if _, err := s.commitTx(); err != nil { // BEGIN implicitly commits
+				return nil, err
+			}
+		}
+		r, err := s.passthrough(sql, args, false)
+		if err != nil {
+			return nil, err
+		}
+		s.startTx()
+		return r, nil
+	case *ast.CommitStmt:
+		if n.CompletionType != ast.CompletionTypeDefault {
+			return nil, rewrite.Unsupported("COMMIT AND CHAIN / RELEASE")
+		}
+		return s.commitTx()
+	case *ast.RollbackStmt:
+		if n.SavepointName != "" {
+			return s.passthrough(sql, args, false)
+		}
+		if n.CompletionType != ast.CompletionTypeDefault {
+			return nil, rewrite.Unsupported("ROLLBACK AND CHAIN / RELEASE")
+		}
+		return s.rollbackTx()
+	case *ast.SavepointStmt, *ast.ReleaseSavepointStmt:
+		return s.passthrough(sql, args, false)
+	case *ast.SetStmt:
+		return s.doSet(n, sql, args)
+	case *ast.UseStmt:
+		r, err := s.passthrough(sql, args, false)
+		if err == nil {
+			s.db = n.DBName
+		}
+		return r, err
+	case *ast.ShowStmt:
+		return s.passthrough(sql, args, binary)
+	}
+	switch n := st.(type) {
+	case *ast.AnalyzeTableStmt:
+		// Statistics maintenance only reads the table; allowed on branched
+		// tables (the statistics describe the shared physical table).
+		if s.inTx {
+			if _, err := s.commitTx(); err != nil {
+				return nil, err
+			}
+		}
+		return s.passthrough(sql, args, binary)
+	case *ast.CreateTableStmt:
+		// CREATE TABLE ... AS SELECT reads through the branch: the SELECT is
+		// rewritten like any read, so the new table receives the visible rows.
+		if n.Select != nil && n.ReferTable == nil && x.ManagedTable(n.Table) == nil {
+			if s.inTx {
+				if _, err := s.commitTx(); err != nil {
+					return nil, err
+				}
+			}
+			r, err := s.generic(x, st, sql, args, false)
+			if err == nil && s.p.cfg.AutoManage && n.TemporaryKeyword == ast.TemporaryNone {
+				if merr := s.p.cat.ManageTable(s.be, n.Table.Name.O); merr != nil {
+					s.logf("auto-manage %s: not branched: %v", n.Table.Name.O, merr)
+				}
+			}
+			return r, err
+		}
+	}
+	if n, ok := st.(*ast.TruncateTableStmt); ok {
+		if t := x.ManagedTable(n.Table); t != nil {
+			return s.doTruncate(x, t)
+		}
+	}
+	if s.p.cfg.AutoManage {
+		if r, err, ok := s.autoManage(x, st, sql, args); ok {
+			return r, err
+		}
+	}
+	// Everything else: refuse if a branched table is involved, otherwise run
+	// it natively (publishing our transaction first if MySQL would commit
+	// implicitly).
+	if s.touchesManaged(x, st) {
+		return nil, rewrite.Unsupported(fmt.Sprintf("%s on branched tables", stmtKind(st)))
+	}
+	if s.inTx && causesImplicitCommit(st) {
+		if _, err := s.commitTx(); err != nil {
+			return nil, err
+		}
+	}
+	return s.passthrough(sql, args, binary)
+}
+
+// doTruncate empties a branched table *in the session's branch*: every
+// visible row gets a tombstone. Like MySQL's TRUNCATE it commits an open
+// transaction first, runs atomically and reports 0 affected rows. Unlike
+// MySQL it cannot reset AUTO_INCREMENT (the counter is shared by all
+// branches) and it is not faster than DELETE.
+func (s *Session) doTruncate(x *rewrite.Ctx, t *catalog.Table) (*mysql.Result, error) {
+	if s.inTx {
+		if _, err := s.commitTx(); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := s.updateLike(x, t, t.Name, nil, nil, nil, "", fmt.Sprintf("%s.%s = 1",
+		catalog.QuoteIdent(t.Name), catalog.QuoteIdent(catalog.ColDeleted))); err != nil {
+		return nil, err
+	}
+	return &mysql.Result{}, nil
+}
+
+// autoManage implements the testing-only AutoManage mode: CREATE TABLE is
+// followed by BRANCH MANAGE when the table qualifies, and DROP TABLE of
+// managed tables is allowed.
+func (s *Session) autoManage(x *rewrite.Ctx, st ast.StmtNode, sql string, args []any) (*mysql.Result, error, bool) {
+	inDB := func(tn *ast.TableName) bool {
+		db := tn.Schema.O
+		if db == "" {
+			db = s.db
+		}
+		return db == s.p.cat.DB
+	}
+	switch n := st.(type) {
+	case *ast.CreateTableStmt:
+		if n.ReferTable != nil || n.Select != nil || n.TemporaryKeyword != ast.TemporaryNone || !inDB(n.Table) || s.touchesManaged(x, st) {
+			return nil, nil, false
+		}
+		if s.inTx {
+			if _, err := s.commitTx(); err != nil {
+				return nil, err, true
+			}
+		}
+		r, err := s.passthrough(sql, args, false)
+		if err != nil {
+			return nil, err, true
+		}
+		if err := s.p.cat.ManageTable(s.be, n.Table.Name.O); err != nil {
+			s.logf("auto-manage %s: not branched: %v", n.Table.Name.O, err)
+		}
+		return r, nil, true
+	case *ast.DropTableStmt:
+		if n.IsView || n.TemporaryKeyword != ast.TemporaryNone {
+			return nil, nil, false
+		}
+		var managed []string
+		for _, tn := range n.Tables {
+			if t := x.ManagedTable(tn); t != nil {
+				managed = append(managed, t.Name)
+			}
+		}
+		if len(managed) == 0 {
+			return nil, nil, false
+		}
+		if s.inTx {
+			if _, err := s.commitTx(); err != nil {
+				return nil, err, true
+			}
+		}
+		r, err := s.passthrough(sql, args, false)
+		if err != nil {
+			return nil, err, true
+		}
+		return r, s.p.cat.Forget(s.be, managed), true
+	}
+	return nil, nil, false
+}
+
+// explainPrefix matches EXPLAIN variants the TiDB parser does not know
+// (FORMAT=TREE, ANALYZE, ...). The statement after the prefix is parsed and
+// rewritten on its own.
+var explainPrefix = regexp.MustCompile(`(?is)^\s*(EXPLAIN|DESCRIBE|DESC)(\s+ANALYZE)?(\s+FORMAT\s*=\s*['"]?\w+['"]?)?\s+`)
+
+func (s *Session) explainVariant(sql string, args []any, binary bool) (*mysql.Result, bool, error) {
+	m := explainPrefix.FindString(sql)
+	if m == "" || args != nil {
+		return nil, false, nil
+	}
+	x := s.ctx()
+	inner, err := x.ParseOne(sql[len(m):])
+	if err != nil {
+		return nil, false, nil
+	}
+	switch inner.(type) {
+	case *ast.SelectStmt, *ast.SetOprStmt:
+	default:
+		return nil, true, rewrite.Unsupported("EXPLAIN of data-modifying statements on branched tables")
+	}
+	if _, err := x.Rewrite(inner); err != nil {
+		return nil, true, err
+	}
+	out, err := x.Restore(inner)
+	if err != nil {
+		return nil, true, err
+	}
+	r, err := s.exec(m+out, binary)
+	return r, true, err
+}
+
+func stmtKind(st ast.StmtNode) string {
+	k := fmt.Sprintf("%T", st)
+	k = strings.TrimPrefix(k, "*ast.")
+	return strings.TrimSuffix(k, "Stmt")
+}
+
+func causesImplicitCommit(st ast.StmtNode) bool {
+	switch st.(type) {
+	case ast.DDLNode, *ast.LockTablesStmt, *ast.UnlockTablesStmt, *ast.GrantStmt, *ast.RevokeStmt,
+		*ast.CreateUserStmt, *ast.DropUserStmt, *ast.AlterUserStmt, *ast.LoadDataStmt, *ast.AnalyzeTableStmt:
+		return true
+	}
+	return false
+}
+
+func (s *Session) touchesManaged(x *rewrite.Ctx, st ast.Node) bool {
+	for _, tn := range rewrite.TableNames(st) {
+		if x.ManagedTable(tn) != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Session) mentionsManaged(sql string) bool {
+	l := strings.ToLower(sql)
+	for _, n := range s.p.cat.TableNames() {
+		if strings.Contains(l, strings.ToLower(n)) {
+			return true
+		}
+	}
+	return false
+}
+
+// passthrough sends the original statement to the backend unchanged.
+func (s *Session) passthrough(sql string, args []any, binary bool) (*mysql.Result, error) {
+	if args != nil && len(args) > 0 {
+		return s.be.Execute(sql, args...)
+	}
+	return s.exec(sql, binary)
+}
+
+// exec runs generated SQL; binary uses a server-side prepared statement so
+// result rows come back in the binary protocol expected by COM_STMT_EXECUTE.
+func (s *Session) exec(sql string, binary bool) (*mysql.Result, error) {
+	s.logf("SQL %s", sql)
+	if !binary {
+		return s.be.Execute(sql)
+	}
+	st, err := s.be.Prepare(sql)
+	if err != nil {
+		return nil, err
+	}
+	defer st.Close()
+	return st.Execute()
+}
+
+// generic rewrites read positions and runs the statement.
+func (s *Session) generic(x *rewrite.Ctx, st ast.StmtNode, sql string, args []any, binary bool) (*mysql.Result, error) {
+	res, err := x.Rewrite(st)
+	if err != nil {
+		return nil, err
+	}
+	if !res.Changed {
+		return s.passthrough(sql, args, binary)
+	}
+	out, err := x.Restore(st)
+	if err != nil {
+		return nil, err
+	}
+	r, err := s.exec(out, binary)
+	if err == nil {
+		s.fixMetadata(r, res)
+	}
+	return r, err
+}
+
+// fixMetadata makes column definitions of rewritten queries look like those
+// of the original query: a column read from a derived table reports the
+// internal alias as org_table, no schema and no key flags.
+func (s *Session) fixMetadata(r *mysql.Result, res *rewrite.Result) {
+	if r == nil || r.Resultset == nil {
+		return
+	}
+	for _, f := range r.Fields {
+		t := res.Aliases[string(f.Table)]
+		if t == nil || !strings.HasPrefix(string(f.OrgTable), "_bm_") || !t.HasColumn(string(f.OrgName)) {
+			continue
+		}
+		f.Data = nil // re-encode from the fields below
+		f.Schema = []byte(s.p.cat.DB)
+		f.OrgTable = []byte(t.Name)
+		if t.PKIndex(string(f.OrgName)) >= 0 {
+			f.Flag |= mysql.PRI_KEY_FLAG
+		}
+	}
+}
+
+func (s *Session) implicitBegin() error {
+	if s.autocommit || s.inTx {
+		return nil
+	}
+	if _, err := s.be.Execute("BEGIN"); err != nil {
+		return err
+	}
+	s.startTx()
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Transactions
+
+func (s *Session) startTx() {
+	s.inTx = true
+	s.txSeq++
+	// Unique among concurrently open transactions on this MySQL server:
+	// backend connection ids are unique while the connection lives.
+	s.txTemp = catalog.TempBase + s.beConnID<<24 + (s.txSeq & 0xFFFFFF)
+	s.txWrites = map[string]*catalog.Table{}
+}
+
+func (s *Session) endTx() {
+	s.inTx = false
+	s.txWrites = nil
+}
+
+// commitTx publishes the transaction's rows as the branch's next revision and
+// commits. The revision is allocated under the branch row's X lock, which is
+// held until COMMIT, so revisions are published in commit order and a branch
+// forked concurrently sees either all or none of this transaction.
+func (s *Session) commitTx() (*mysql.Result, error) {
+	if !s.inTx {
+		return s.be.Execute("COMMIT")
+	}
+	if len(s.txWrites) > 0 {
+		if err := s.publish(); err != nil {
+			_, _ = s.be.Execute("ROLLBACK")
+			s.endTx()
+			return nil, err
+		}
+	}
+	r, err := s.be.Execute("COMMIT")
+	s.endTx()
+	return r, err
+}
+
+func (s *Session) publish() error {
+	b := s.branch.ID
+	if _, err := s.be.Execute(fmt.Sprintf("UPDATE %s SET head_revision = head_revision + 1 WHERE id = %d", s.p.cat.T(catalog.BranchesTable), b)); err != nil {
+		return err
+	}
+	r, err := s.be.Execute(fmt.Sprintf("SELECT head_revision FROM %s WHERE id = %d", s.p.cat.T(catalog.BranchesTable), b))
+	if err != nil {
+		return err
+	}
+	rev, err := r.GetInt(0, 0)
+	if err != nil {
+		return err
+	}
+	for _, t := range s.txWrites {
+		if _, err := s.be.Execute(fmt.Sprintf("UPDATE %s SET %s = %d WHERE %s = %d AND %s = %d",
+			catalog.QuoteIdent(t.Name), catalog.QuoteIdent(catalog.ColRevision), rev,
+			catalog.QuoteIdent(catalog.ColBranch), b, catalog.QuoteIdent(catalog.ColRevision), s.txTemp)); err != nil {
+			return err
+		}
+	}
+	s.logf("published revision %d of branch %s", rev, s.branch.Name)
+	return nil
+}
+
+func (s *Session) rollbackTx() (*mysql.Result, error) {
+	r, err := s.be.Execute("ROLLBACK")
+	s.endTx()
+	return r, err
+}
+
+// writeTx runs fn atomically: in its own transaction under autocommit, or
+// under a savepoint inside an open transaction (our write paths issue several
+// backend statements; a failure must not leave half of them applied).
+func (s *Session) writeTx(fn func() (*mysql.Result, error)) (*mysql.Result, error) {
+	if s.asOf >= 0 {
+		return nil, mysql.NewError(mysql.ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION,
+			fmt.Sprintf("BranchMySQL: session is a read-only view of branch '%s' at revision %d", s.branch.Name, s.asOf))
+	}
+	auto := !s.inTx
+	if auto {
+		if _, err := s.be.Execute("BEGIN"); err != nil {
+			return nil, err
+		}
+		s.startTx()
+	} else if _, err := s.be.Execute("SAVEPOINT _bm_stmt"); err != nil {
+		return nil, err
+	}
+	r, err := fn()
+	if err != nil {
+		if isTxAborting(err) {
+			s.endTx()
+		} else if auto {
+			_, _ = s.rollbackTx()
+		} else {
+			_, _ = s.be.Execute("ROLLBACK TO SAVEPOINT _bm_stmt")
+		}
+		return nil, err
+	}
+	if auto {
+		if _, err := s.commitTx(); err != nil {
+			return nil, err
+		}
+	}
+	return r, nil
+}
+
+func (s *Session) backendDead(err error) bool {
+	if _, perr := s.be.Execute("DO 1"); perr != nil {
+		var me *mysql.MyError
+		return !errors.As(unwrapMyError(perr), &me)
+	}
+	return false
+}
+
+// unwrapMyError returns the MySQL error inside err (the backend client wraps
+// errors), so the client receives the backend's code and SQLSTATE unchanged.
+func unwrapMyError(err error) error {
+	var me *mysql.MyError
+	if errors.As(err, &me) {
+		return me
+	}
+	if c, ok := pkgerrors.Cause(err).(*mysql.MyError); ok {
+		return c
+	}
+	return err
+}
+
+// isTxAborting: errors after which InnoDB has rolled back the transaction.
+func isTxAborting(err error) bool {
+	var me *mysql.MyError
+	if errors.As(unwrapMyError(err), &me) {
+		return me.Code == mysql.ER_LOCK_DEADLOCK
+	}
+	return false
+}
+
+func (s *Session) afterError(err error) {
+	if s.inTx && isTxAborting(err) {
+		s.endTx()
+	}
+}
+
+// ---------------------------------------------------------------------------
+// SET
+
+func (s *Session) doSet(n *ast.SetStmt, sql string, args []any) (*mysql.Result, error) {
+	newAC, acChanged := s.autocommit, false
+	for _, va := range n.Variables {
+		name := strings.ToLower(va.Name)
+		switch {
+		case name == "autocommit":
+			v, ok := boolConst(va.Value)
+			if !ok {
+				return nil, rewrite.Unsupported("SET autocommit to a non-constant value")
+			}
+			newAC, acChanged = v, true
+		case strings.Contains(name, "isolation"):
+			v, ok := rewrite.ConstValue(va.Value)
+			lvl := strings.ToUpper(strings.ReplaceAll(fmt.Sprint(v), " ", "-"))
+			if !ok || lvl != "READ-COMMITTED" {
+				return nil, rewrite.Unsupported(fmt.Sprintf("transaction isolation level %v (BranchMySQL provides READ COMMITTED semantics only)", v))
+			}
+		}
+	}
+	if acChanged && newAC && !s.autocommit && s.inTx {
+		// MySQL commits the open transaction when autocommit is switched on.
+		if _, err := s.commitTx(); err != nil {
+			return nil, err
+		}
+	}
+	r, err := s.passthrough(sql, args, false)
+	if err != nil {
+		return nil, err
+	}
+	if acChanged {
+		s.autocommit = newAC
+	}
+	if err := s.refreshSQLMode(); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+func boolConst(e ast.ExprNode) (bool, bool) {
+	if e == nil {
+		return false, false
+	}
+	if _, ok := e.(*ast.DefaultExpr); ok {
+		return true, true
+	}
+	if c, ok := e.(*ast.ColumnNameExpr); ok {
+		switch strings.ToUpper(c.Name.Name.O) {
+		case "ON", "TRUE":
+			return true, true
+		case "OFF", "FALSE":
+			return false, true
+		}
+		return false, false
+	}
+	v, ok := rewrite.ConstValue(e)
+	if !ok {
+		return false, false
+	}
+	switch x := v.(type) {
+	case int64:
+		return x != 0, true
+	case uint64:
+		return x != 0, true
+	case string:
+		switch strings.ToUpper(x) {
+		case "ON", "1", "TRUE":
+			return true, true
+		case "OFF", "0", "FALSE":
+			return false, true
+		}
+	}
+	return false, false
+}

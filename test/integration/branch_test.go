@@ -1,0 +1,632 @@
+package integration
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/givia/mysqlcow/internal/rewrite"
+)
+
+var shopSchema = []string{
+	`CREATE TABLE customer (
+		id BIGINT NOT NULL AUTO_INCREMENT,
+		name VARCHAR(100) NOT NULL,
+		city VARCHAR(100) NOT NULL,
+		PRIMARY KEY (id),
+		INDEX city_lookup (city)
+	)`,
+	`CREATE TABLE orders (
+		id BIGINT NOT NULL,
+		customer_id BIGINT NOT NULL,
+		amount INT NOT NULL,
+		PRIMARY KEY (id),
+		INDEX by_customer (customer_id)
+	)`,
+	`CREATE TABLE audit_log (id INT AUTO_INCREMENT PRIMARY KEY, msg VARCHAR(200))`,
+	`INSERT INTO customer (id, name, city) VALUES
+		(1, 'Alice', 'Amsterdam'), (2, 'Bob', 'Amsterdam'), (3, 'Carol', 'Utrecht'),
+		(4, 'Dave', 'Delft'), (5, 'Eve', 'Amsterdam')`,
+	`INSERT INTO orders VALUES (10, 1, 100), (11, 1, 50), (12, 3, 70), (13, 5, 20)`,
+}
+
+// strategies runs a test body once per read strategy; every semantic test
+// must pass with each of them.
+func strategies(t *testing.T, fn func(t *testing.T, opts rewrite.Options)) {
+	for _, o := range []rewrite.Options{
+		{Strategy: rewrite.Latest, PointLookups: true},
+		{Strategy: rewrite.Latest, PointLookups: false},
+		{Strategy: rewrite.NotExists, PointLookups: false},
+		{Strategy: rewrite.Window, PointLookups: false},
+	} {
+		t.Run(fmt.Sprintf("%s-point=%v", o.Strategy, o.PointLookups), func(t *testing.T) { fn(t, o) })
+	}
+}
+
+func TestBranchSemantics(t *testing.T) {
+	strategies(t, func(t *testing.T, opts rewrite.Options) {
+		e := newEnv(t, "bm_semantics", opts, shopSchema, "customer", "orders")
+		integ := e.conn(t, "")
+		ctx := context.Background()
+
+		physical := func() string {
+			return scalar(t, e.backend, "SELECT COUNT(*) FROM customer")
+		}
+		before := physical()
+		mustExec(t, integ, "BRANCH CREATE A")
+		mustExec(t, integ, "BRANCH CREATE B FROM integration")
+		if physical() != before {
+			t.Fatalf("branch creation copied data")
+		}
+
+		a := e.conn(t, "A")
+		b := e.conn(t, "B")
+
+		// Inheritance.
+		expect(t, rows(t, a, "SELECT id, name, city FROM customer ORDER BY id"),
+			"1|Alice|Amsterdam", "2|Bob|Amsterdam", "3|Carol|Utrecht", "4|Dave|Delft", "5|Eve|Amsterdam")
+
+		// Hidden metadata.
+		expect(t, columns(t, a, "SELECT * FROM customer"), "id", "name", "city")
+		_, err := a.QueryContext(ctx, "SELECT revision FROM customer")
+		expectErr(t, err, 1054)
+		_, err = a.ExecContext(ctx, "UPDATE customer SET name = 'x' WHERE branch_id = 1")
+		expectErr(t, err, 1054)
+
+		// Branch-local override, delete, insert.
+		r := mustExec(t, a, "UPDATE customer SET city = 'Rotterdam' WHERE id = 1")
+		if n, _ := r.RowsAffected(); n != 1 {
+			t.Fatalf("update affected %d", n)
+		}
+		r = mustExec(t, a, "DELETE FROM customer WHERE id = 2")
+		if n, _ := r.RowsAffected(); n != 1 {
+			t.Fatalf("delete affected %d", n)
+		}
+		r = mustExec(t, a, "INSERT INTO customer (name, city) VALUES ('Frank', 'Amsterdam')")
+		newID, _ := r.LastInsertId()
+		if newID <= 5 {
+			t.Fatalf("auto-increment id %d", newID)
+		}
+		expect(t, rows(t, a, "SELECT LAST_INSERT_ID()"), fmt.Sprint(newID))
+
+		expect(t, rows(t, a, "SELECT id, city FROM customer ORDER BY id"),
+			"1|Rotterdam", "3|Utrecht", "4|Delft", "5|Amsterdam", fmt.Sprintf("%d|Amsterdam", newID))
+		// A predicate must never expose an overridden or deleted ancestor row.
+		expect(t, rows(t, a, "SELECT id FROM customer WHERE city = 'Amsterdam' ORDER BY id"), "5", fmt.Sprint(newID))
+		expect(t, rows(t, a, "SELECT id FROM customer WHERE id = 2"))
+		expect(t, rows(t, a, "SELECT id FROM customer WHERE id = 1 AND city = 'Amsterdam'"))
+
+		// Sibling isolation and parent unaffected.
+		want := []string{"1|Amsterdam", "2|Amsterdam", "3|Utrecht", "4|Delft", "5|Amsterdam"}
+		expect(t, rows(t, b, "SELECT id, city FROM customer ORDER BY id"), want...)
+		expect(t, rows(t, integ, "SELECT id, city FROM customer ORDER BY id"), want...)
+
+		// Nested branch and parent snapshot isolation.
+		mustExec(t, integ, "BRANCH CREATE C FROM A")
+		c := e.conn(t, "C")
+		mustExec(t, a, "UPDATE customer SET city = 'Leiden' WHERE id = 3")   // after C forked
+		mustExec(t, integ, "UPDATE customer SET city = 'Gouda' WHERE id = 4") // after A forked
+		expect(t, rows(t, c, "SELECT id, city FROM customer ORDER BY id"),
+			"1|Rotterdam", "3|Utrecht", "4|Delft", "5|Amsterdam", fmt.Sprintf("%d|Amsterdam", newID))
+		expect(t, rows(t, a, "SELECT city FROM customer WHERE id = 4"), "Delft")
+		expect(t, rows(t, b, "SELECT city FROM customer WHERE id = 4"), "Delft") // B also forked before
+		expect(t, rows(t, integ, "SELECT city FROM customer WHERE id = 4"), "Gouda")
+
+		// Closest branch wins; deleting and re-creating an inherited key.
+		mustExec(t, c, "UPDATE customer SET name = 'Alicia' WHERE id = 1")
+		expect(t, rows(t, c, "SELECT name, city FROM customer WHERE id = 1"), "Alicia|Rotterdam")
+		expect(t, rows(t, a, "SELECT name FROM customer WHERE id = 1"), "Alice")
+		mustExec(t, c, "DELETE FROM customer WHERE id = 3")
+		_, err = c.ExecContext(ctx, "INSERT INTO customer (id, name, city) VALUES (1, 'dup', 'x')")
+		expectErr(t, err, 1062)
+		_, err = c.ExecContext(ctx, "INSERT INTO customer (id, name, city) VALUES (2, 'Bob2', 'Haarlem')")
+		if err != nil { // 2 was deleted in A, so the key is free in C
+			t.Fatal(err)
+		}
+		mustExec(t, c, "INSERT INTO customer (id, name, city) VALUES (3, 'Carol2', 'Breda')")
+		expect(t, rows(t, c, "SELECT id, name FROM customer WHERE id IN (2, 3) ORDER BY id"), "2|Bob2", "3|Carol2")
+		expect(t, rows(t, a, "SELECT id, name, city FROM customer WHERE id IN (2, 3) ORDER BY id"), "3|Carol|Leiden")
+
+		// INSERT IGNORE skips duplicates only.
+		r = mustExec(t, c, "INSERT IGNORE INTO customer (id, name, city) VALUES (1, 'x', 'x'), (77, 'Gina', 'Zwolle')")
+		if n, _ := r.RowsAffected(); n != 1 {
+			t.Fatalf("insert ignore affected %d", n)
+		}
+
+		// Aggregation, GROUP BY, JOIN, subquery, CTE, set operations.
+		expect(t, rows(t, a, "SELECT city, COUNT(*) FROM customer GROUP BY city ORDER BY city"),
+			"Amsterdam|2", "Delft|1", "Leiden|1", "Rotterdam|1")
+		mustExec(t, a, "UPDATE orders SET amount = amount + 1 WHERE customer_id = 1")
+		mustExec(t, a, "DELETE FROM orders WHERE id = 12")
+		mustExec(t, a, "INSERT INTO orders VALUES (14, 4, 5)")
+		expect(t, rows(t, a, `SELECT c.name, SUM(o.amount) FROM customer c JOIN orders o ON o.customer_id = c.id
+			GROUP BY c.name ORDER BY c.name`), "Alice|152", "Dave|5", "Eve|20")
+		expect(t, rows(t, b, `SELECT c.name, SUM(o.amount) FROM customer c JOIN orders o ON o.customer_id = c.id
+			GROUP BY c.name ORDER BY c.name`), "Alice|150", "Carol|70", "Eve|20")
+		expect(t, rows(t, a, `SELECT c.name, o.id FROM customer c LEFT JOIN orders o ON o.customer_id = c.id
+			WHERE c.id IN (3, 4) ORDER BY c.id`), "Carol|NULL", "Dave|14")
+		expect(t, rows(t, a, "SELECT name FROM customer WHERE id IN (SELECT customer_id FROM orders) ORDER BY name"), "Alice", "Dave", "Eve")
+		expect(t, rows(t, a, "SELECT name FROM customer c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id AND o.amount > 100)"), "Alice")
+		expect(t, rows(t, a, "WITH big AS (SELECT customer_id, SUM(amount) s FROM orders GROUP BY customer_id) SELECT c.name, big.s FROM big JOIN customer c ON c.id = big.customer_id ORDER BY big.s DESC LIMIT 1"), "Alice|152")
+		expect(t, rows(t, a, "SELECT id FROM customer WHERE id < 3 UNION ALL SELECT id FROM orders WHERE id = 14 ORDER BY id"), "1", "14")
+		expect(t, rows(t, a, "SELECT (SELECT COUNT(*) FROM customer), (SELECT MAX(amount) FROM orders)"), "5|101")
+
+		// Writes whose WHERE contains a subquery over another branched table.
+		r = mustExec(t, a, "UPDATE customer SET city = 'Buyer' WHERE id IN (SELECT customer_id FROM orders WHERE amount > 50)")
+		if n, _ := r.RowsAffected(); n != 1 {
+			t.Fatalf("affected %d", n)
+		}
+		// INSERT ... SELECT from a branched table into an unmanaged table.
+		mustExec(t, a, "INSERT INTO audit_log (msg) SELECT CONCAT('customer ', name) FROM customer WHERE city = 'Buyer'")
+		expect(t, rows(t, a, "SELECT msg FROM audit_log"), "customer Alice")
+		// ORDER BY / LIMIT on UPDATE and DELETE.
+		r = mustExec(t, b, "UPDATE customer SET name = UPPER(name) WHERE city = 'Amsterdam' ORDER BY id DESC LIMIT 2")
+		if n, _ := r.RowsAffected(); n != 2 {
+			t.Fatalf("affected %d", n)
+		}
+		expect(t, rows(t, b, "SELECT name FROM customer WHERE city = 'Amsterdam' ORDER BY id"), "Alice", "BOB", "EVE")
+		// Left-to-right assignment semantics are MySQL's own.
+		mustExec(t, b, "UPDATE customer SET city = 'X', name = CONCAT(name, '-', city) WHERE id = 3")
+		expect(t, rows(t, b, "SELECT name, city FROM customer WHERE id = 3"), "Carol-X|X")
+		// Unchanged rows are matched, not changed (MySQL affected-rows semantics).
+		r = mustExec(t, b, "UPDATE customer SET city = 'X' WHERE id = 3")
+		if n, _ := r.RowsAffected(); n != 0 {
+			t.Fatalf("no-op update affected %d", n)
+		}
+
+		// Historical revision access.
+		var revs []string
+		for _, l := range rows(t, integ, "BRANCH LIST") {
+			if strings.Contains(l, "|A|") {
+				revs = append(revs, l)
+			}
+		}
+		h := e.conn(t, "A")
+		mustExec(t, h, "BRANCH USE A AT 1")
+		expect(t, rows(t, h, "SELECT id, city FROM customer WHERE id IN (1, 3) ORDER BY id"), "1|Rotterdam", "3|Utrecht")
+		_, err = h.ExecContext(ctx, "UPDATE customer SET city = 'no' WHERE id = 1")
+		expectErr(t, err, 1792)
+		mustExec(t, h, "BRANCH USE A AT 0")
+		expect(t, rows(t, h, "SELECT id, city FROM customer WHERE id IN (1, 2) ORDER BY id"), "1|Amsterdam", "2|Amsterdam")
+
+		// History is append-only: every logical write added a version.
+		if n := scalar(t, e.backend, "SELECT COUNT(*) FROM customer WHERE branch_id = 1"); n != "6" {
+			t.Fatalf("integration has %s physical rows, want 6 (5 + 1 update)", n)
+		}
+	})
+}
+
+func TestTransactions(t *testing.T) {
+	e := newEnv(t, "bm_tx", defaultOpts(), shopSchema, "customer", "orders")
+	ctx := context.Background()
+	adm := e.conn(t, "")
+	mustExec(t, adm, "BRANCH CREATE A")
+	a := e.conn(t, "A")
+	other := e.conn(t, "A")
+
+	// Rollback: never visible, not even as a revision.
+	mustExec(t, a, "BEGIN")
+	mustExec(t, a, "UPDATE customer SET city = 'Nowhere' WHERE id = 1")
+	mustExec(t, a, "INSERT INTO customer (id, name, city) VALUES (50, 'Tmp', 'Tmp')")
+	mustExec(t, a, "DELETE FROM customer WHERE id = 2")
+	// Read-your-own-writes, including repeated updates of the same row.
+	mustExec(t, a, "UPDATE customer SET city = CONCAT(city, '!') WHERE id = 1")
+	expect(t, rows(t, a, "SELECT id, city FROM customer WHERE id IN (1, 2, 50) ORDER BY id"), "1|Nowhere!", "50|Tmp")
+	// Others do not see uncommitted work.
+	expect(t, rows(t, other, "SELECT id, city FROM customer WHERE id IN (1, 2, 50) ORDER BY id"), "1|Amsterdam", "2|Amsterdam")
+	mustExec(t, a, "ROLLBACK")
+	expect(t, rows(t, a, "SELECT id, city FROM customer WHERE id IN (1, 2, 50) ORDER BY id"), "1|Amsterdam", "2|Amsterdam")
+	if n := scalar(t, e.backend, "SELECT COUNT(*) FROM customer WHERE branch_id <> 1"); n != "0" {
+		t.Fatalf("rolled back rows persisted: %s", n)
+	}
+	expect(t, rows(t, adm, "SELECT head_revision FROM _bm_branches WHERE name = 'A'"), "0")
+
+	// Commit publishes one revision for the whole transaction.
+	mustExec(t, a, "START TRANSACTION")
+	mustExec(t, a, "UPDATE customer SET city = 'One' WHERE id = 1")
+	mustExec(t, a, "UPDATE customer SET city = 'Three' WHERE id = 3")
+	mustExec(t, a, "UPDATE orders SET amount = 0 WHERE id = 10")
+	// Atomic publication: a branch forked while the transaction is open sees
+	// none of it, a branch forked afterwards sees all of it.
+	mustExec(t, adm, "BRANCH CREATE D FROM A")
+	mustExec(t, a, "COMMIT")
+	mustExec(t, adm, "BRANCH CREATE E FROM A")
+	d, ee := e.conn(t, "D"), e.conn(t, "E")
+	expect(t, rows(t, d, "SELECT city FROM customer WHERE id IN (1, 3) ORDER BY id"), "Amsterdam", "Utrecht")
+	expect(t, rows(t, d, "SELECT amount FROM orders WHERE id = 10"), "100")
+	expect(t, rows(t, ee, "SELECT city FROM customer WHERE id IN (1, 3) ORDER BY id"), "One", "Three")
+	expect(t, rows(t, ee, "SELECT amount FROM orders WHERE id = 10"), "0")
+	expect(t, rows(t, adm, "SELECT head_revision FROM _bm_branches WHERE name = 'A'"), "1")
+	expect(t, rows(t, e.backend, "SELECT DISTINCT revision FROM customer WHERE branch_id = (SELECT id FROM _bm_branches WHERE name = 'A')"), "1")
+
+	// autocommit = 0
+	mustExec(t, a, "SET autocommit = 0")
+	mustExec(t, a, "UPDATE customer SET city = 'AC0' WHERE id = 4")
+	expect(t, rows(t, other, "SELECT city FROM customer WHERE id = 4"), "Delft")
+	mustExec(t, a, "COMMIT")
+	expect(t, rows(t, other, "SELECT city FROM customer WHERE id = 4"), "AC0")
+	mustExec(t, a, "UPDATE customer SET city = 'AC0-rolled-back' WHERE id = 4")
+	mustExec(t, a, "ROLLBACK")
+	mustExec(t, a, "UPDATE customer SET city = 'AC1' WHERE id = 4")
+	mustExec(t, a, "SET autocommit = 1") // commits implicitly, like MySQL
+	expect(t, rows(t, other, "SELECT city FROM customer WHERE id = 4"), "AC1")
+
+	// Statement atomicity inside a transaction: a failing multi-row INSERT
+	// leaves nothing behind, earlier statements survive.
+	mustExec(t, a, "BEGIN")
+	mustExec(t, a, "UPDATE customer SET city = 'kept' WHERE id = 5")
+	_, err := a.ExecContext(ctx, "INSERT INTO customer (id, name, city) VALUES (60, 'ok', 'ok'), (1, 'dup', 'dup')")
+	expectErr(t, err, 1062)
+	expect(t, rows(t, a, "SELECT id FROM customer WHERE id = 60"))
+	mustExec(t, a, "COMMIT")
+	expect(t, rows(t, other, "SELECT city FROM customer WHERE id = 5"), "kept")
+
+	// database/sql transactions via the driver.
+	tx, err := e.open(t, "A").BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, tx, "UPDATE customer SET name = 'TxName' WHERE id = 5")
+	expect(t, rows(t, tx, "SELECT name FROM customer WHERE id = 5"), "TxName")
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, rows(t, other, "SELECT name FROM customer WHERE id = 5"), "Eve")
+}
+
+func TestConcurrentWrites(t *testing.T) {
+	e := newEnv(t, "bm_conc", defaultOpts(), []string{
+		`CREATE TABLE counter (id INT PRIMARY KEY, v INT NOT NULL)`,
+		`INSERT INTO counter VALUES (1, 0), (2, 0)`,
+	}, "counter")
+	adm := e.conn(t, "")
+	mustExec(t, adm, "BRANCH CREATE A")
+	mustExec(t, adm, "BRANCH CREATE B")
+
+	// Lost updates are impossible: N workers increment the same inherited row.
+	const workers, iters = 8, 25
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*iters)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			db := e.open(t, "A")
+			defer db.Close()
+			for i := 0; i < iters; i++ {
+				// Mix autocommit statements and explicit transactions.
+				if i%2 == 0 {
+					if _, err := db.Exec("UPDATE counter SET v = v + 1 WHERE id = 1"); err != nil {
+						errs <- err
+					}
+					continue
+				}
+				tx, err := db.Begin()
+				if err != nil {
+					errs <- err
+					continue
+				}
+				if _, err := tx.Exec("UPDATE counter SET v = v + 1 WHERE id = 1"); err != nil {
+					tx.Rollback()
+					errs <- err
+					continue
+				}
+				if err := tx.Commit(); err != nil {
+					errs <- err
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	a := e.conn(t, "A")
+	expect(t, rows(t, a, "SELECT v FROM counter WHERE id = 1"), fmt.Sprint(workers*iters))
+	expect(t, rows(t, adm, "SELECT v FROM counter WHERE id = 1"), "0")
+
+	// Same row, same branch: the second writer waits for the first and then
+	// builds on its committed value.
+	t1, t2 := e.conn(t, "A"), e.conn(t, "A")
+	mustExec(t, t1, "BEGIN")
+	mustExec(t, t1, "UPDATE counter SET v = v + 10 WHERE id = 2")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		mustExec(t, t2, "UPDATE counter SET v = v + 1 WHERE id = 2")
+	}()
+	if waitDone(done, 500*time.Millisecond) {
+		t.Fatal("second writer of the same row did not wait")
+	}
+	mustExec(t, t1, "COMMIT")
+	if !waitDone(done, 5*time.Second) {
+		t.Fatal("second writer still blocked after commit")
+	}
+	expect(t, rows(t, a, "SELECT v FROM counter WHERE id = 2"), "11")
+
+	// Same inherited row in sibling branches: no blocking.
+	b := e.conn(t, "B")
+	mustExec(t, t1, "BEGIN")
+	mustExec(t, t1, "UPDATE counter SET v = 100 WHERE id = 2")
+	done = make(chan struct{})
+	go func() {
+		defer close(done)
+		mustExec(t, b, "UPDATE counter SET v = 200 WHERE id = 2")
+	}()
+	if !waitDone(done, 2*time.Second) {
+		t.Fatal("writer in sibling branch was blocked")
+	}
+	// Different rows in the same branch: no blocking either.
+	done = make(chan struct{})
+	go func() {
+		defer close(done)
+		mustExec(t, t2, "UPDATE counter SET v = 5 WHERE id = 1")
+	}()
+	if !waitDone(done, 2*time.Second) {
+		t.Fatal("writer of a different row was blocked")
+	}
+	mustExec(t, t1, "COMMIT")
+	expect(t, rows(t, a, "SELECT id, v FROM counter ORDER BY id"), "1|5", "2|100")
+	expect(t, rows(t, b, "SELECT id, v FROM counter ORDER BY id"), "1|0", "2|200")
+
+	// Concurrent INSERT of the same new key: exactly one succeeds.
+	var ok, dup int
+	var mu sync.Mutex
+	wg = sync.WaitGroup{}
+	for w := 0; w < 6; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			db := e.open(t, "A")
+			defer db.Close()
+			_, err := db.Exec("INSERT INTO counter VALUES (99, 1)")
+			mu.Lock()
+			defer mu.Unlock()
+			if err == nil {
+				ok++
+			} else if strings.Contains(err.Error(), "1062") {
+				dup++
+			} else {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if ok != 1 || dup != 5 {
+		t.Fatalf("concurrent insert: %d ok, %d duplicate", ok, dup)
+	}
+}
+
+func TestSelectForUpdate(t *testing.T) {
+	e := newEnv(t, "bm_lock", defaultOpts(), shopSchema, "customer", "orders")
+	adm := e.conn(t, "")
+	mustExec(t, adm, "BRANCH CREATE A")
+	t1, t2 := e.conn(t, "A"), e.conn(t, "A")
+
+	// The spec's example: read-lock-modify on an inherited row.
+	mustExec(t, t1, "BEGIN")
+	expect(t, rows(t, t1, "SELECT id, city FROM customer WHERE id = 1 FOR UPDATE"), "1|Amsterdam")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		mustExec(t, t2, "UPDATE customer SET city = CONCAT(city, '+t2') WHERE id = 1")
+	}()
+	if waitDone(done, 500*time.Millisecond) {
+		t.Fatal("UPDATE did not wait for SELECT ... FOR UPDATE")
+	}
+	mustExec(t, t1, "UPDATE customer SET city = 'Rotterdam' WHERE id = 1")
+	mustExec(t, t1, "COMMIT")
+	if !waitDone(done, 5*time.Second) {
+		t.Fatal("UPDATE still blocked after COMMIT")
+	}
+	expect(t, rows(t, t1, "SELECT city FROM customer WHERE id = 1"), "Rotterdam+t2")
+
+	// A second FOR UPDATE on the same row waits too; one on another row does not.
+	mustExec(t, t1, "BEGIN")
+	rows(t, t1, "SELECT * FROM customer WHERE id = 3 FOR UPDATE")
+	mustExec(t, t2, "BEGIN")
+	rows(t, t2, "SELECT * FROM customer WHERE id = 4 FOR UPDATE")
+	done = make(chan struct{})
+	go func() {
+		defer close(done)
+		rows(t, t2, "SELECT * FROM customer WHERE id = 3 FOR SHARE")
+	}()
+	if waitDone(done, 500*time.Millisecond) {
+		t.Fatal("FOR SHARE did not wait for FOR UPDATE")
+	}
+	mustExec(t, t1, "COMMIT")
+	<-done
+	mustExec(t, t2, "COMMIT")
+
+	// Locking a key that does not exist blocks a concurrent INSERT of it.
+	mustExec(t, t1, "BEGIN")
+	expect(t, rows(t, t1, "SELECT * FROM customer WHERE id = 500 FOR UPDATE"))
+	done = make(chan struct{})
+	var insErr error
+	go func() {
+		defer close(done)
+		_, insErr = t2.ExecContext(context.Background(), "INSERT INTO customer (id, name, city) VALUES (500, 'late', 'x')")
+	}()
+	if waitDone(done, 500*time.Millisecond) {
+		t.Fatal("INSERT did not wait for FOR UPDATE on the missing key")
+	}
+	mustExec(t, t1, "INSERT INTO customer (id, name, city) VALUES (500, 'first', 'x')")
+	mustExec(t, t1, "COMMIT")
+	<-done
+	expectErr(t, insErr, 1062)
+
+	// Range locking is not implemented: a range FOR UPDATE locks the rows it
+	// returns (and nothing else) — documented, tested so it stays explicit.
+	mustExec(t, t1, "BEGIN")
+	expect(t, rows(t, t1, "SELECT id FROM customer WHERE city = 'Delft' FOR UPDATE"), "4")
+	mustExec(t, t1, "ROLLBACK")
+}
+
+func TestUnsupportedIsExplicit(t *testing.T) {
+	e := newEnv(t, "bm_unsup", defaultOpts(), shopSchema, "customer", "orders")
+	a := e.conn(t, "")
+	ctx := context.Background()
+	for _, q := range []string{
+		"REPLACE INTO customer VALUES (1, 'x', 'y')",
+		"INSERT INTO customer VALUES (1, 'x', 'y') ON DUPLICATE KEY UPDATE name = 'z'",
+		"UPDATE customer SET id = 99 WHERE id = 1",
+		"UPDATE customer c JOIN orders o ON o.customer_id = c.id SET c.city = 'x'",
+		"DELETE c FROM customer c JOIN orders o ON o.customer_id = c.id",
+		"SELECT * FROM customer c JOIN orders o ON o.customer_id = c.id FOR UPDATE",
+		"SELECT * FROM customer WHERE id = 1 FOR UPDATE NOWAIT",
+		"SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+		"SET SESSION transaction_isolation = 'SERIALIZABLE'",
+		"ALTER TABLE customer ADD COLUMN x INT",
+		"DROP TABLE orders",
+		"CREATE VIEW v_customer AS SELECT * FROM customer",
+		"LOCK TABLES customer WRITE",
+		"INSERT INTO customer (id, name, city) SELECT id + 100, name, city FROM customer",
+		"INSERT INTO customer (id, name, city) VALUES (RAND() * 1000, 'x', 'y')",
+	} {
+		_, err := a.ExecContext(ctx, q)
+		expectErr(t, err, 1235)
+	}
+	// Without multiStatements in the DSN, MySQL's answer: syntax error, nothing executed.
+	_, err0 := a.ExecContext(ctx, "UPDATE customer SET city = 'x' WHERE id = 1; SELECT 2")
+	expectErr(t, err0, 1064)
+	// And nothing was changed by them.
+	expect(t, rows(t, a, "SELECT COUNT(*) FROM customer"), "5")
+	// Allowed: INSERT ... SELECT with an omitted AUTO_INCREMENT key.
+	mustExec(t, a, "INSERT INTO customer (name, city) SELECT name, 'Copy' FROM customer WHERE id <= 2")
+	expect(t, rows(t, a, "SELECT COUNT(*) FROM customer WHERE city = 'Copy'"), "2")
+	// Backend errors keep their code, on rewritten and passthrough paths.
+	_, err := a.ExecContext(ctx, "SELECT nosuchcol FROM customer")
+	expectErr(t, err, 1054)
+	_, err = a.ExecContext(ctx, "SELECT * FROM nosuchtable")
+	expectErr(t, err, 1146)
+	_, err = a.ExecContext(ctx, "INSERT INTO customer (id, name, city) VALUES (900, NULL, 'x')")
+	expectErr(t, err, 1048)
+	// READ COMMITTED may be requested explicitly.
+	mustExec(t, a, "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+	expect(t, rows(t, a, "SELECT @@transaction_isolation"), "READ-COMMITTED")
+	// Schema changes on unmanaged tables still work.
+	mustExec(t, a, "CREATE TABLE scratch (id INT PRIMARY KEY)")
+	mustExec(t, a, "DROP TABLE scratch")
+	// CREATE TABLE ... AS SELECT copies the branch's visible rows; ANALYZE is allowed.
+	mustExec(t, a, "ANALYZE TABLE customer")
+	mustExec(t, a, "UPDATE customer SET city = 'CTAS' WHERE id = 1")
+	mustExec(t, a, "CREATE TABLE ctas AS SELECT id, city FROM customer WHERE id <= 2")
+	expect(t, rows(t, e.backend, "SELECT id, city FROM ctas ORDER BY id"), "1|CTAS", "2|Amsterdam")
+	_, err = a.ExecContext(ctx, "CREATE TABLE copy_like LIKE customer")
+	expectErr(t, err, 1235)
+	// EXPLAIN variants the parser does not know run on the rewritten query.
+	for _, q := range []string{"EXPLAIN FORMAT=TREE SELECT * FROM customer WHERE city = 'Delft'", "EXPLAIN ANALYZE SELECT COUNT(*) FROM customer"} {
+		if r := rows(t, a, q); len(r) != 1 || !strings.Contains(r[0], "branch_id") {
+			t.Fatalf("%s: %q", q, r)
+		}
+	}
+	// TRUNCATE empties the table in the session's branch only.
+	mustExec(t, a, "BRANCH CREATE T")
+	tr := e.conn(t, "T")
+	mustExec(t, tr, "TRUNCATE TABLE orders")
+	expect(t, rows(t, tr, "SELECT COUNT(*) FROM orders"), "0")
+	expect(t, rows(t, a, "SELECT COUNT(*) FROM orders"), "4")
+	mustExec(t, tr, "INSERT INTO orders VALUES (10, 1, 1)") // keys are free again
+	expect(t, rows(t, tr, "SELECT id, amount FROM orders"), "10|1")
+	// Managing tables the PoC cannot keep correct is refused.
+	mustExec(t, e.backend, "CREATE TABLE uniq (id INT PRIMARY KEY, email VARCHAR(50), UNIQUE KEY (email))")
+	_, err = a.ExecContext(ctx, "BRANCH MANAGE uniq")
+	expectErr(t, err, 1235)
+}
+
+func TestPreparedStatements(t *testing.T) {
+	e := newEnv(t, "bm_prep", defaultOpts(), []string{
+		`CREATE TABLE item (id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, sku VARCHAR(20) NOT NULL,
+			price DECIMAL(10,2) NOT NULL, created DATETIME(3) NULL, data BLOB NULL)`,
+		`INSERT INTO item (sku, price, created) VALUES ('a', 1.50, '2026-01-02 03:04:05.678'), ('b', 2.00, NULL)`,
+	}, "item")
+	adm := e.conn(t, "")
+	mustExec(t, adm, "BRANCH CREATE P")
+	db := e.open(t, "P") // go-sql-driver uses server-side prepared statements for args
+	defer db.Close()
+
+	expect(t, rows(t, db, "SELECT sku, price, created FROM item WHERE id = ?", 1), "a|1.50|2026-01-02 03:04:05.678")
+	r := mustExec(t, db, "INSERT INTO item (sku, price, created, data) VALUES (?, ?, ?, ?)", "c'\\x", 9.99, time.Date(2026, 5, 6, 7, 8, 9, 0, time.UTC), []byte{0, 1, 2, 'x'})
+	id, _ := r.LastInsertId()
+	expect(t, rows(t, db, "SELECT sku, price, created, HEX(data) FROM item WHERE id = ?", id), "c'\\x|9.99|2026-05-06 07:08:09.000|00010278")
+	r = mustExec(t, db, "UPDATE item SET price = price * ? WHERE sku IN (?, ?)", 2, "a", "b")
+	if n, _ := r.RowsAffected(); n != 2 {
+		t.Fatalf("affected %d", n)
+	}
+	expect(t, rows(t, db, "SELECT sku, price FROM item ORDER BY id"), "a|3.00", "b|4.00", "c'\\x|9.99")
+	expect(t, rows(t, adm, "SELECT sku, price FROM item ORDER BY id"), "a|1.50", "b|2.00")
+	// Typed scanning through the binary protocol.
+	var price float64
+	var created time.Time
+	if err := db.QueryRow("SELECT price, created FROM item WHERE id = ?", 1).Scan(&price, new([]byte)); err != nil {
+		t.Fatal(err)
+	}
+	_ = created
+	if price != 3 {
+		t.Fatalf("price %v", price)
+	}
+}
+
+func TestMultiStatements(t *testing.T) {
+	e := newEnv(t, "bm_multi", defaultOpts(), shopSchema, "customer", "orders")
+	adm := e.conn(t, "")
+	mustExec(t, adm, "BRANCH CREATE M")
+	db, err := sql.Open("mysql", fmt.Sprintf("app+M:secret@tcp(%s)/%s?multiStatements=true", e.addr, e.db))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	ctx := context.Background()
+
+	// Several writes in one query, each through the branch write path.
+	r, err := db.ExecContext(ctx, "UPDATE customer SET city = 'M1' WHERE id = 1; DELETE FROM customer WHERE id = 2; INSERT INTO customer (id, name, city) VALUES (60, 'Multi', 'M')")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := r.RowsAffected(); n != 1 { // go-sql-driver reports the last statement's count
+		t.Fatalf("affected %d", n)
+	}
+	expect(t, rows(t, db, "SELECT id, city FROM customer WHERE id IN (1, 2, 60) ORDER BY id"), "1|M1", "60|M")
+	expect(t, rows(t, adm, "SELECT id, city FROM customer WHERE id IN (1, 2, 60) ORDER BY id"), "1|Amsterdam", "2|Amsterdam")
+
+	// Several result sets, including OK results in between.
+	rs, err := db.QueryContext(ctx, "SELECT COUNT(*) FROM customer; DO 1; SELECT name FROM customer WHERE id = 60")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sets [][]string
+	for {
+		var set []string
+		for rs.Next() {
+			var v string
+			rs.Scan(&v)
+			set = append(set, v)
+		}
+		sets = append(sets, set)
+		if !rs.NextResultSet() {
+			break
+		}
+	}
+	rs.Close()
+	if fmt.Sprint(sets) != "[[5] [Multi]]" {
+		t.Fatalf("result sets %q", sets)
+	}
+
+	// A failing statement stops execution; earlier statements stay applied.
+	_, err = db.ExecContext(ctx, "UPDATE customer SET city = 'before' WHERE id = 3; INSERT INTO customer (id, name, city) VALUES (1, 'dup', 'x'); UPDATE customer SET city = 'after' WHERE id = 4")
+	expectErr(t, err, 1062)
+	expect(t, rows(t, db, "SELECT id, city FROM customer WHERE id IN (3, 4) ORDER BY id"), "3|before", "4|Delft")
+
+	// Transactions spanning statements of one query.
+	mustExec(t, db, "BEGIN; UPDATE customer SET city = 'tx' WHERE id = 5; ROLLBACK")
+	expect(t, rows(t, db, "SELECT city FROM customer WHERE id = 5"), "Amsterdam")
+	mustExec(t, db, "BEGIN; UPDATE customer SET city = 'tx' WHERE id = 5; COMMIT")
+	expect(t, rows(t, adm, "SELECT city FROM customer WHERE id = 5"), "Amsterdam")
+	expect(t, rows(t, db, "SELECT city FROM customer WHERE id = 5"), "tx")
+}

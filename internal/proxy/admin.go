@@ -1,0 +1,155 @@
+package proxy
+
+import (
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/go-mysql-org/go-mysql/mysql"
+
+	"github.com/givia/mysqlcow/internal/catalog"
+	"github.com/givia/mysqlcow/internal/rewrite"
+)
+
+// Proxy-level commands. They start with the word BRANCH, which is not valid
+// MySQL, so they can never be confused with application SQL:
+//
+//	BRANCH CREATE <name> [FROM <parent>]   fork (default parent: current branch)
+//	BRANCH USE <name> [AT <revision>]      switch branch; AT gives a read-only historical view
+//	BRANCH CURRENT                         current branch, revision bound and chain
+//	BRANCH LIST                            all branches
+//	BRANCH MANAGE <table>                  convert a table into a branched table
+//	BRANCH TABLES                          managed tables
+//	BRANCH STRATEGY <latest|notexists|window> [POINT ON|OFF]   session read strategy (benchmarks)
+
+var branchName = regexp.MustCompile(`^[A-Za-z0-9_.\-]{1,64}$`)
+
+func isAdmin(sql string) bool {
+	f := strings.Fields(sql)
+	return len(f) > 0 && strings.EqualFold(f[0], "BRANCH")
+}
+
+func adminErr(format string, args ...any) error {
+	return mysql.NewError(mysql.ER_UNKNOWN_ERROR, "BranchMySQL: "+fmt.Sprintf(format, args...))
+}
+
+func unident(s string) string { return strings.Trim(s, "`'\"") }
+
+func (s *Session) admin(sql string) (*mysql.Result, error) {
+	sql = strings.TrimSuffix(strings.TrimSpace(sql), ";")
+	f := strings.Fields(sql)
+	if len(f) < 2 {
+		return nil, adminErr("usage: BRANCH CREATE|USE|CURRENT|LIST|MANAGE|TABLES|STRATEGY ...")
+	}
+	cmd := strings.ToUpper(f[1])
+	if s.inTx && cmd != "CURRENT" && cmd != "LIST" && cmd != "TABLES" {
+		return nil, adminErr("BRANCH %s is not allowed inside a transaction", cmd)
+	}
+	switch cmd {
+	case "CREATE":
+		if len(f) != 3 && !(len(f) == 5 && strings.EqualFold(f[3], "FROM")) {
+			return nil, adminErr("usage: BRANCH CREATE <name> [FROM <parent>]")
+		}
+		name := unident(f[2])
+		if !branchName.MatchString(name) {
+			return nil, adminErr("invalid branch name %q", name)
+		}
+		parent := s.branch
+		if len(f) == 5 {
+			p, err := s.p.cat.Branch(s.be, unident(f[4]))
+			if err != nil {
+				return nil, err
+			}
+			parent = p
+		}
+		b, err := s.p.cat.CreateBranch(s.be, name, parent)
+		if err != nil {
+			return nil, err
+		}
+		return s.simple([]string{"branch", "id", "parent", "fork_revision"}, [][]any{{b.Name, b.ID, parent.Name, b.ForkRev}})
+	case "USE":
+		if len(f) != 3 && !(len(f) == 5 && strings.EqualFold(f[3], "AT")) {
+			return nil, adminErr("usage: BRANCH USE <name> [AT <revision>]")
+		}
+		b, err := s.p.cat.Branch(s.be, unident(f[2]))
+		if err != nil {
+			return nil, err
+		}
+		asOf := int64(-1)
+		if len(f) == 5 {
+			if asOf, err = strconv.ParseInt(f[4], 10, 64); err != nil || asOf < 0 {
+				return nil, adminErr("invalid revision %q", f[4])
+			}
+		}
+		if err := s.setBranch(b, asOf); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	case "CURRENT":
+		var chain []string
+		for _, l := range s.chain {
+			bound := "head"
+			if l.Bound != catalog.Unbounded {
+				bound = strconv.FormatInt(l.Bound, 10)
+			}
+			chain = append(chain, fmt.Sprintf("%d@%s", l.Branch, bound))
+		}
+		r, err := s.be.Execute(fmt.Sprintf("SELECT head_revision FROM %s WHERE id = %d", s.p.cat.T(catalog.BranchesTable), s.branch.ID))
+		if err != nil {
+			return nil, err
+		}
+		head, _ := r.GetInt(0, 0)
+		asOf := any(nil)
+		if s.asOf >= 0 {
+			asOf = s.asOf
+		}
+		return s.simple([]string{"branch", "id", "head_revision", "as_of_revision", "chain", "strategy"},
+			[][]any{{s.branch.Name, s.branch.ID, head, asOf, strings.Join(chain, " > "), fmt.Sprintf("%s point=%v", s.opts.Strategy, s.opts.PointLookups)}})
+	case "LIST":
+		return s.be.Execute(`SELECT b.id, b.name, p.name AS parent, b.fork_revision, b.head_revision, b.created_at
+			FROM ` + s.p.cat.T(catalog.BranchesTable) + ` b LEFT JOIN ` + s.p.cat.T(catalog.BranchesTable) + ` p ON p.id = b.parent_id ORDER BY b.id`)
+	case "MANAGE":
+		name := unident(f[len(f)-1])
+		if s.db != s.p.cat.DB {
+			return nil, adminErr("connect to database %q to manage its tables", s.p.cat.DB)
+		}
+		if err := s.p.cat.ManageTable(s.be, name); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	case "TABLES":
+		var rows [][]any
+		for _, n := range s.p.cat.TableNames() {
+			t := s.p.cat.Table(n)
+			rows = append(rows, []any{t.Name, t.ID, strings.Join(t.PK, ","), t.AutoInc})
+		}
+		return s.simple([]string{"table", "id", "primary_key", "auto_increment"}, rows)
+	case "STRATEGY":
+		if len(f) < 3 {
+			return nil, adminErr("usage: BRANCH STRATEGY <latest|notexists|window> [POINT ON|OFF]")
+		}
+		switch rewrite.Strategy(strings.ToLower(f[2])) {
+		case rewrite.NotExists, rewrite.Window, rewrite.Latest:
+			s.opts.Strategy = rewrite.Strategy(strings.ToLower(f[2]))
+		default:
+			return nil, adminErr("unknown strategy %q", f[2])
+		}
+		if len(f) == 5 && strings.EqualFold(f[3], "POINT") {
+			s.opts.PointLookups = strings.EqualFold(f[4], "ON")
+		}
+		return nil, nil
+	}
+	return nil, adminErr("unknown command BRANCH %s", f[1])
+}
+
+func (s *Session) simple(names []string, rows [][]any) (*mysql.Result, error) {
+	if len(rows) == 0 {
+		rows = [][]any{}
+	}
+	rs, err := mysql.BuildSimpleResultset(names, rows, false)
+	if err != nil {
+		return nil, err
+	}
+	return mysql.NewResult(rs), nil
+}
