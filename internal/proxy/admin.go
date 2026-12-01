@@ -134,7 +134,7 @@ func (s *Session) admin(sql string) (*mysql.Result, error) {
 		if s.db != s.p.cat.DB {
 			return nil, adminErr("connect to database %q to manage its tables", s.p.cat.DB)
 		}
-		if err := s.p.cat.ManageTables(s.be, names); err != nil {
+		if err := s.manageTables(names); err != nil {
 			return nil, err
 		}
 		return nil, nil

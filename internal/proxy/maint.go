@@ -89,6 +89,27 @@ func (p *Proxy) purgeLocks(conn *client.Conn) (int, error) {
 	}
 }
 
+// withSide runs fn on a pooled backend connection outside every session.
+func (p *Proxy) withSide(fn func(*client.Conn) error) error {
+	var conn *client.Conn
+	select {
+	case conn = <-p.side:
+	default:
+		c, err := client.Connect(p.cfg.BackendAddr, p.cfg.BackendUser, p.cfg.BackendPassword, p.cfg.BackendDB)
+		if err != nil {
+			return err
+		}
+		conn = c
+	}
+	err := fn(conn)
+	select {
+	case p.side <- conn:
+	default:
+		conn.Close()
+	}
+	return err
+}
+
 // sideExec runs one autocommit statement on a pooled backend connection of
 // its own (outside every session's transaction).
 func (p *Proxy) sideExec(sql string) error {

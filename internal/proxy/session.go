@@ -1116,7 +1116,7 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 			r, err := s.generic(x, st, sql, args, false)
 			s.captureWarnings(r)
 			if err == nil && s.p.cfg.AutoManage && n.TemporaryKeyword == ast.TemporaryNone {
-				if merr := s.p.cat.ManageTables(s.be, []string{n.Table.Name.O}); merr != nil {
+				if merr := s.manageTables([]string{n.Table.Name.O}); merr != nil {
 					s.logf("auto-manage %s: not branched: %v", n.Table.Name.O, merr)
 				}
 			}
@@ -1195,7 +1195,7 @@ func (s *Session) autoManage(x *rewrite.Ctx, st ast.StmtNode, sql string, args [
 			return nil, err, true
 		}
 		s.captureWarnings(r)
-		if err := s.p.cat.ManageTables(s.be, []string{n.Table.Name.O}); err != nil {
+		if err := s.manageTables([]string{n.Table.Name.O}); err != nil {
 			s.logf("auto-manage %s: not branched: %v", n.Table.Name.O, err)
 		}
 		return r, nil, true
@@ -2033,4 +2033,16 @@ func (s *Session) columnNames(sql string) ([]string, error) {
 		names = append(names, string(f.Name))
 	}
 	return names, nil
+}
+
+// manageTables branches tables. A session temporary table of the same name
+// would receive the conversion's ALTER TABLE (temporary tables shadow even
+// qualified names), so then it runs on a connection of its own.
+func (s *Session) manageTables(names []string) error {
+	for _, n := range names {
+		if s.tempTables[strings.ToLower(s.p.cat.DB+"."+n)] {
+			return s.p.withSide(func(c *client.Conn) error { return s.p.cat.ManageTables(c, names) })
+		}
+	}
+	return s.p.cat.ManageTables(s.be, names)
 }

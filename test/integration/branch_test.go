@@ -2271,3 +2271,36 @@ func TestTemporaryTableRenames(t *testing.T) {
 	_, err := a.ExecContext(context.Background(), "ALTER VIEW nosuch AS SELECT id FROM customer")
 	expectErr(t, err, 1146)
 }
+
+func TestTemporaryTablesAutoManage(t *testing.T) {
+	autoManage = true
+	defer func() { autoManage = false }()
+	e := newEnv(t, "bm_tmpauto", defaultOpts(), nil)
+	a := e.conn(t, "")
+	for _, q := range []string{
+		"CREATE TABLE t1 (c int not null, d char (10) not null)",
+		"insert into t1 values(1,''),(2,'a'),(3,'b')",
+		"CREATE TEMPORARY TABLE t1 (a int not null, b char (10) not null)",
+		"insert into t1 values(4,'e'),(5,'f'),(6,'g')",
+		"alter table t1 rename t2",
+		"select * from t1", "select * from t2",
+		"CREATE TABLE t2 (x int not null, y int not null)",
+		"alter table t2 rename t1",
+		"select * from t1",
+		"create TEMPORARY TABLE t2 engine=heap select * from t1",
+		"create TEMPORARY TABLE IF NOT EXISTS t2 (a int) engine=heap",
+		"select * from t2",
+		"alter table t2 add primary key (a,b)",
+		"drop table t1,t2",
+		"select * from t1",
+		"drop table t2",
+		"create temporary table t1 select *,2 as e from t1",
+		"select * from t1",
+		"drop table t1",
+		"drop table t1",
+	} {
+		if _, err := a.ExecContext(context.Background(), q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+}

@@ -200,7 +200,7 @@ func (s *Session) doCreateLike(x *rewrite.Ctx, n *ast.CreateTableStmt, src *cata
 		s.tempTables[s.tempKey(n.Table)] = true
 	}
 	if s.p.cfg.AutoManage && n.TemporaryKeyword == ast.TemporaryNone && (n.Table.Schema.O == "" || n.Table.Schema.O == s.p.cat.DB) {
-		if err := s.p.cat.ManageTables(s.be, []string{n.Table.Name.O}); err != nil {
+		if err := s.manageTables([]string{n.Table.Name.O}); err != nil {
 			s.logf("auto-manage %s: not branched: %v", n.Table.Name.O, err)
 		}
 	}
@@ -280,7 +280,7 @@ func (s *Session) doCreateWithFKs(x *rewrite.Ctx, n *ast.CreateTableStmt) (*mysq
 		return nil, err
 	}
 	name := n.Table.Name.O
-	if err := s.p.cat.ManageTables(s.be, []string{name}); err != nil {
+	if err := s.manageTables([]string{name}); err != nil {
 		_, _ = s.be.Execute("DROP TABLE " + catalog.QuoteIdent(name))
 		return nil, err
 	}

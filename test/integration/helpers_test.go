@@ -42,6 +42,10 @@ func backendDSN(t testing.TB) *mysql.Config {
 	return cfg
 }
 
+// autoManage starts the proxies of newEnv with -auto-manage (as the MySQL
+// suite runner does).
+var autoManage bool
+
 // newEnv creates a fresh database with the given schema/data, starts a proxy
 // for it and manages the listed tables.
 func newEnv(t testing.TB, name string, opts rewrite.Options, schema []string, managed ...string) *env {
@@ -63,6 +67,7 @@ func newEnv(t testing.TB, name string, opts rewrite.Options, schema []string, ma
 	p, err := proxy.New(proxy.Config{
 		BackendAddr: cfg.Addr, BackendUser: cfg.User, BackendPassword: cfg.Passwd, BackendDB: name,
 		Users: map[string]string{"app": "secret"}, Rewrite: opts, Verbose: os.Getenv("BM_VERBOSE") != "",
+		AutoManage: autoManage,
 	})
 	if err != nil {
 		t.Fatal(err)
