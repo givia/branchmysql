@@ -16,7 +16,7 @@
 # from a shared queue, longest first.
 #
 # Usage: test/mtr/run.sh [test ...]      (default: the core list below)
-# Needs: images bm-mtr:8.4 (see docs/COMPATIBILITY.md) and mysqlcow-proxy
+# Needs: images bm-mtr:8.4 (docker build -t bm-mtr:8.4 test/mtr) and mysqlcow-proxy
 #        (docker compose build proxy).
 set -uo pipefail
 cd "$(dirname "$0")"

@@ -64,7 +64,21 @@ func (s *Session) doPrepare(x *rewrite.Ctx, n *ast.PrepareStmt, sql string) (*my
 	// duplicate columns); it is never executed there. Not with logical views:
 	// MySQL would see their physical placeholders, which differ.
 	if !s.usesLogicalView(x, stmts[0]) {
-		if _, err := s.be.Execute("PREPARE `_bm_check` FROM " + catalog.QuoteString(text, s.noBackslash)); err != nil {
+		check := text
+		// INSERT without a column list: the physical table has more columns.
+		if ins, ok := stmts[0].(*ast.InsertStmt); ok && len(ins.Columns) == 0 && !ins.Setlist {
+			if _, tn := tableSourceOf(ins.Table); tn != nil {
+				if t := x.ManagedTable(tn); t != nil {
+					for _, c := range t.Columns {
+						ins.Columns = append(ins.Columns, &ast.ColumnName{Name: ast.NewCIStr(c)})
+					}
+					if txt, err := x.Restore(ins); err == nil {
+						check = txt
+					}
+				}
+			}
+		}
+		if _, err := s.be.Execute("PREPARE `_bm_check` FROM " + catalog.QuoteString(check, s.noBackslash)); err != nil {
 			return nil, err
 		}
 		_, _ = s.be.Execute("DEALLOCATE PREPARE `_bm_check`")

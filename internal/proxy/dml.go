@@ -723,6 +723,17 @@ func (s *Session) doInsert(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table) 
 		}
 	}
 	upsert := len(n.OnDuplicate) > 0
+	if n.Select == nil {
+		var exprs []ast.Node
+		for _, row := range n.Lists {
+			for _, e := range row {
+				exprs = append(exprs, e)
+			}
+		}
+		if err := selfReference(t, t.Name, exprs...); err != nil {
+			return nil, err
+		}
+	}
 	for _, a := range n.OnDuplicate {
 		if t.PKIndex(a.Column.Name.O) >= 0 || (n.Select != nil && len(sourceRefs(a.Expr, t)) > 0) {
 			return s.writeTx(func() (*mysql.Result, error) { return s.upsertMovingKeys(x, n, t) })
@@ -750,6 +761,14 @@ func (s *Session) insertSelectAuto(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog
 		ignore = "IGNORE "
 	}
 	return s.writeTx(func() (*mysql.Result, error) {
+		// The source becomes a derived table: its columns need unique names.
+		if sel, ok := n.Select.(*ast.SelectStmt); ok && sel.Fields != nil {
+			for i, f := range sel.Fields.Fields {
+				if f.WildCard == nil {
+					f.AsName = ast.NewCIStr(fmt.Sprintf("_bm_c%d", i))
+				}
+			}
+		}
 		if _, err := x.Rewrite(n.Select); err != nil {
 			return nil, err
 		}
@@ -2255,7 +2274,7 @@ func (s *Session) upsertMovingKeys(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog
 				return nil, rewrite.Unsupported("ON DUPLICATE KEY UPDATE referring to columns of a set operation")
 			}
 			// MySQL: a grouped / aggregated SELECT's columns can't be used.
-			agg := sel.GroupBy != nil || sel.Distinct
+			agg := sel.GroupBy != nil
 			for _, f := range sel.Fields.Fields {
 				if f.Expr != nil {
 					f.Expr.Accept(&aggFinder{found: &agg})

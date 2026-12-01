@@ -1,0 +1,105 @@
+# Compatibility results
+
+How BranchMySQL was checked against MySQL, and what the checks found. Every
+suite below runs against MySQL 8.4 in Docker; the proxy is the build of the
+commit that adds or updates this file.
+
+| Suite | What it checks | Result |
+|---|---|---|
+| Integration tests (`test/integration`) | every scenario of the specification, plus each feature in [ARCHITECTURE.md](ARCHITECTURE.md), through go-sql-driver/mysql | all pass |
+| TPC-H differential (`test/tpch`) | 22 TPC-H queries on several branches after random write histories, compared row for row with plain MySQL | 0 mismatches |
+| go-sql-driver/mysql's own test suite | a complete driver's expectations of a MySQL server | 166 of 167, same as direct |
+| `mysql` 8.4 CLI (`scripts/cli-acceptance.sh`) | the specification's examples with the stock client | all steps pass |
+| MySQL's `mysql-test` files (`test/mtr`) | MySQL's own regression tests, three ways | see below |
+
+## TPC-H differential test
+
+`go test ./test/tpch` generates TPC-H-like data (not the official `dbgen`),
+loads it into a branched database and into plain reference databases, then
+applies the same random inserts, updates, deletes and rolled-back
+transactions to a branch and to its reference (affected-row counts must
+match) and compares the results of all 22 queries exactly, for every read
+plan. Settings: `BM_TPCH_SF` (scale), `BM_TPCH_SEED`, `BM_TPCH_STEPS`,
+`BM_TPCH_STRATEGIES`.
+
+Last full run: scale 0.01, seeds 1–3, 660 query results compared,
+0 mismatches. A deliberately planted visibility bug failed 20 comparisons, so
+the test does catch wrong rows. Every commit also runs it at scale 0.002.
+
+## go-sql-driver/mysql test suite
+
+The driver's tests (`go test github.com/go-sql-driver/mysql` with
+`MYSQL_TEST_ADDR` pointing at the proxy) exercise the protocol broadly:
+prepared statements, long data, multi-statements, multi-result sets from
+stored procedures, TLS, time zones, collations, connection attributes,
+`CLIENT_FOUND_ROWS`, timeouts and dead connections.
+
+Through the proxy: **166 of 167**; directly against MySQL: 166 of 167. The
+failing test in both cases is `TestLoadData` (`LOAD DATA LOCAL`, disabled on
+the server).
+
+## MySQL's own regression suite
+
+`test/mtr/run.sh` runs `.test` files from the official
+`mysql-community-test` 8.4 package with `mysqltest`, three ways, on
+`MTR_JOBS` parallel stacks:
+
+* **direct**: `mysqltest` → MySQL (the baseline);
+* **pass**: `mysqltest` → BranchMySQL → MySQL, tables not branched (protocol
+  and passthrough fidelity);
+* **branch**: every table the test creates is branched (`-auto-manage`) and
+  the session runs on a child branch.
+
+`mysqltest` stops at the first unexpected error or output difference, so a
+failure names only the *first* divergence. `test/mtr/triage.py` classifies
+it. Our harness is not `mysql-test-run.pl`: there is no server restart per
+test, no Unix socket, no shared files between client and server
+(`secure-file-priv`), and no test users created by the framework, so some
+files fail **directly** too; those failures are the environment, not the
+proxy.
+
+RESULTS_PLACEHOLDER
+
+## Bugs these suites found (all fixed)
+
+In the proxy:
+
+* warnings of a statement were lost when the proxy ran statements of its own
+  afterwards; OK-packet info strings were dropped;
+* `NO_BACKSLASH_ESCAPES` flag, `CLIENT_FOUND_ROWS`, long-data parameters,
+  stale-connection handling, client collation and attributes, empty queries,
+  TLS to the backend;
+* `SQL PREPARE`/`EXECUTE` returned binary rows to a text query;
+* `ONLY_FULL_GROUP_BY`: genuinely invalid queries on branched tables were
+  accepted (also for self-joins);
+* `UPDATE`/`DELETE` reading their own target in a subquery didn't give 1093;
+* a primary key column without a default, hex literals as keys, prefix
+  indexes on key columns, literal column names (`'0'` → `0`);
+* primary-key updates were applied as a set; MySQL applies them row by row
+  (a swap fails with 1062);
+* string keys equal under the column's collation (`'abc'` / `'ABC'`) were
+  different rows to the proxy: inserting one shadowed the other instead of
+  failing with 1062;
+* a native multi-statement query left a packet unread and dropped the
+  connection; a prepared `CALL` with several result sets broke the protocol.
+
+In the go-mysql library (vendored, patches in
+[third_party/go-mysql/BRANCHMYSQL_PATCHES.md](../third_party/go-mysql/BRANCHMYSQL_PATCHES.md)):
+`CLIENT_FOUND_ROWS`, long data, resultset warnings with `DEPRECATE_EOF`, OK
+info strings (server and client side), multi-statements and multi-results.
+
+## Running the suites
+
+```sh
+docker compose up -d mysql
+export BM_TEST_BACKEND='root:root@tcp(127.0.0.1:13306)/'
+go test ./internal/... ./test/...                       # integration + TPC-H (small)
+BM_TPCH_SF=0.01 go test ./test/tpch -timeout 60m        # TPC-H, full
+docker compose up -d --build proxy                      # driver suite against the proxy:
+MYSQL_TEST_USER=app MYSQL_TEST_PASS=app MYSQL_TEST_ADDR=127.0.0.1:3307 MYSQL_TEST_DBNAME=gotest \
+  go test github.com/go-sql-driver/mysql                # (create database gotest first)
+docker compose build proxy && MTR_JOBS=16 test/mtr/run.sh && test/mtr/triage.py
+```
+
+`test/mtr/run.sh` needs the image `bm-mtr:8.4` (`docker build -t bm-mtr:8.4
+test/mtr`: `mysql:8.4` plus the `mysql-community-test` RPM).

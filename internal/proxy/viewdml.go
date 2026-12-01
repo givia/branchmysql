@@ -37,8 +37,11 @@ func (s *Session) mergeView(x *rewrite.Ctx, tn *ast.TableName) (*ast.TableName, 
 		if lv == nil {
 			return tn, nil, "", cols, true
 		}
-		if cols != nil {
+		if cols != nil || lv.Temptable {
 			return nil, nil, "", nil, false // renaming views over views: not handled
+		}
+		if lv.Check {
+			return nil, nil, "", nil, false // WITH CHECK OPTION: not enforced, so not written through
 		}
 		st, err := x.ParseOne(lv.SQL)
 		if err != nil {
@@ -223,8 +226,11 @@ func (s *Session) expandViewTargets(x *rewrite.Ctx, refs *ast.TableRefsClause, k
 		if x.LogicalView(src.tn) == nil {
 			continue
 		}
-		base, where, from, cols, ok := s.mergeView(x, src.tn)
 		isTarget := targets == nil || targets[src.alias] || targets[src.tn.Name.L]
+		if lv := x.LogicalView(src.tn); isTarget && lv.Check && !lv.Temptable {
+			return nil, nil, rewrite.Unsupported("writing through a view WITH CHECK OPTION over branched tables")
+		}
+		base, where, from, cols, ok := s.mergeView(x, src.tn)
 		if ok && cols != nil && len(srcs) > 1 {
 			ok = false // column mapping in multi-table statements: not handled
 		}

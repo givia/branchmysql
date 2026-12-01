@@ -200,6 +200,9 @@ type View struct {
 	Name string
 	Cols []string // optional column list
 	SQL  string   // the SELECT as the application wrote it (normalized)
+	// Temptable: ALGORITHM=TEMPTABLE (never updatable); Check: WITH CHECK
+	// OPTION.
+	Temptable, Check bool
 }
 
 // View returns the logical view with the given name, or nil.
@@ -223,8 +226,15 @@ func (c *Catalog) ViewNames() []string {
 
 // SaveView stores (or replaces) a logical view.
 func (c *Catalog) SaveView(conn *client.Conn, v *View) error {
-	if _, err := conn.Execute(fmt.Sprintf("REPLACE INTO %s (name, cols, definition) VALUES (?, ?, ?)", c.T(ViewsTable)),
-		v.Name, strings.Join(v.Cols, ","), v.SQL); err != nil {
+	var opts []string
+	if v.Temptable {
+		opts = append(opts, "temptable")
+	}
+	if v.Check {
+		opts = append(opts, "check")
+	}
+	if _, err := conn.Execute(fmt.Sprintf("REPLACE INTO %s (name, cols, definition, options) VALUES (?, ?, ?, ?)", c.T(ViewsTable)),
+		v.Name, strings.Join(v.Cols, ","), v.SQL, strings.Join(opts, ",")); err != nil {
 		return err
 	}
 	return c.changed(conn)
@@ -389,7 +399,8 @@ func (c *Catalog) Bootstrap(conn *client.Conn) error {
 		`CREATE TABLE IF NOT EXISTS ` + c.T(ViewsTable) + ` (
 			name VARCHAR(64) NOT NULL PRIMARY KEY,
 			cols TEXT NULL,
-			definition MEDIUMTEXT NOT NULL
+			definition MEDIUMTEXT NOT NULL,
+			options VARCHAR(64) NULL
 		) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS ` + c.T(LocksTable) + ` (
 			table_id INT NOT NULL,
@@ -418,6 +429,15 @@ func (c *Catalog) Bootstrap(conn *client.Conn) error {
 			if _, err := conn.Execute(`ALTER TABLE ` + c.T(TablesTable) + ` ADD COLUMN ` + col + ` TEXT NULL`); err != nil {
 				return err
 			}
+		}
+	}
+	r, err := conn.Execute(`SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = 'options'`, meta, ViewsTable)
+	if err != nil {
+		return err
+	}
+	if n, _ := r.GetInt(0, 0); n == 0 {
+		if _, err := conn.Execute(`ALTER TABLE ` + c.T(ViewsTable) + ` ADD COLUMN options VARCHAR(64) NULL`); err != nil {
+			return err
 		}
 	}
 	return c.Load(conn)
@@ -480,7 +500,7 @@ func (c *Catalog) Load(conn *client.Conn) error {
 		tables[name] = t
 	}
 	views := map[string]*View{}
-	vr, err = conn.Execute(`SELECT name, IFNULL(cols, ''), definition FROM ` + c.T(ViewsTable))
+	vr, err = conn.Execute(`SELECT name, IFNULL(cols, ''), definition, IFNULL(options, '') FROM ` + c.T(ViewsTable))
 	if err != nil {
 		return err
 	}
@@ -492,6 +512,9 @@ func (c *Catalog) Load(conn *client.Conn) error {
 			v.Cols = strings.Split(cols, ",")
 		}
 		v.SQL, _ = vr.GetString(i, 2)
+		opts, _ := vr.GetString(i, 3)
+		v.Temptable = strings.Contains(opts, "temptable")
+		v.Check = strings.Contains(opts, "check")
 		views[v.Name] = v
 	}
 	c.mu.Lock()

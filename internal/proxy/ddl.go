@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
@@ -154,6 +155,31 @@ func (s *Session) doAlter(x *rewrite.Ctx, n *ast.AlterTableStmt, t *catalog.Tabl
 	refuse := func(what string) (*mysql.Result, error) {
 		return nil, rewrite.Unsupported(what + " on branched tables")
 	}
+	// Index names in use after this statement's drops (MySQL names an
+	// unnamed index after its first column, adding _2, _3... if taken; the
+	// physical index starts with branch_id, so the proxy must name it).
+	taken := map[string]bool{"primary": true}
+	for name := range idx {
+		taken[strings.ToLower(name)] = true
+	}
+	for _, sp := range n.Specs {
+		if sp.Tp == ast.AlterTableDropIndex {
+			delete(taken, strings.ToLower(sp.Name))
+		}
+	}
+	autoName := func(name string, parts []*ast.IndexPartSpecification) string {
+		if name != "" {
+			taken[strings.ToLower(name)] = true
+			return name
+		}
+		base := indexName("", parts)
+		name = base
+		for i := 2; taken[strings.ToLower(name)]; i++ {
+			name = fmt.Sprintf("%s_%d", base, i)
+		}
+		taken[strings.ToLower(name)] = true
+		return name
+	}
 	var keep []*ast.AlterTableSpec
 	for _, sp := range n.Specs {
 		switch sp.Tp {
@@ -221,14 +247,15 @@ func (s *Session) doAlter(x *rewrite.Ctx, n *ast.AlterTableStmt, t *catalog.Tabl
 			c := sp.Constraint
 			switch c.Tp {
 			case ast.ConstraintKey, ast.ConstraintIndex:
-				idx[indexName(c.Name, c.Keys)] = partDefs(c.Keys)
+				c.Name = autoName(c.Name, c.Keys)
+				idx[c.Name] = partDefs(c.Keys)
 				parts, err := branchIndexParts(t, c.Keys)
 				if err != nil {
 					return nil, err
 				}
 				c.Keys = parts
 			case ast.ConstraintUniq, ast.ConstraintUniqKey, ast.ConstraintUniqIndex:
-				u, err := newUnique(c.Name, c.Keys)
+				u, err := newUnique(autoName(c.Name, c.Keys), c.Keys)
 				if err != nil {
 					return nil, err
 				}
@@ -452,12 +479,12 @@ func (s *Session) doRenameTables(x *rewrite.Ctx, n *ast.RenameTableStmt) (*mysql
 // SELECT is stored and expanded on every read (so each branch sees its own
 // data); a physical placeholder view keeps SHOW TABLES, SHOW COLUMNS and tools
 // working. Such views are not updatable.
+var viewCheckOption = regexp.MustCompile(`(?is)\bWITH\s+(CASCADED\s+|LOCAL\s+)?CHECK\s+OPTION\s*;?\s*$`)
+
 func (s *Session) doCreateView(x *rewrite.Ctx, n *ast.CreateViewStmt) (*mysql.Result, error) {
 	if err := s.ddlPrologue(); err != nil {
 		return nil, err
 	}
-	// CHECK OPTION only governs writes through a view; these views are not
-	// updatable, so it has nothing to check.
 	if n.ViewName.Schema.O != "" && n.ViewName.Schema.O != s.p.cat.DB {
 		return nil, rewrite.Unsupported("views over branched tables in another database")
 	}
@@ -476,7 +503,10 @@ func (s *Session) doCreateView(x *rewrite.Ctx, n *ast.CreateViewStmt) (*mysql.Re
 	if err != nil {
 		return nil, err
 	}
-	return r, s.p.cat.SaveView(s.be, &catalog.View{Name: n.ViewName.Name.O, Cols: cols, SQL: orig})
+	// The parser can't tell "WITH CASCADED CHECK OPTION" from no clause.
+	check := viewCheckOption.MatchString(n.Text())
+	return r, s.p.cat.SaveView(s.be, &catalog.View{Name: n.ViewName.Name.O, Cols: cols, SQL: orig,
+		Temptable: n.Algorithm == ast.AlgorithmTemptable, Check: check})
 }
 
 func (s *Session) doDropViews(x *rewrite.Ctx, n *ast.DropTableStmt, sql string) (*mysql.Result, error) {

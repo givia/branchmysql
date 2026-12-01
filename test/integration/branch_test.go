@@ -998,6 +998,13 @@ func TestUpserts(t *testing.T) {
 	_, err = a.ExecContext(ctx, "INSERT INTO account (id, email) VALUES (3001, 'q') ON DUPLICATE KEY UPDATE id = 1")
 	expectErr(t, err, 1062)
 	expect(t, rows(t, a, "SELECT id FROM account WHERE email = 'copy-bob@x.com'"), "3001")
+	// A VALUES subquery may not read the target table (1093); PREPARE of an
+	// INSERT without a column list.
+	_, err = a.ExecContext(ctx, "INSERT INTO account (id, email) VALUES ((SELECT MAX(id) FROM account) + 1, 'x')")
+	expectErr(t, err, 1093)
+	mustExec(t, a, "PREPARE ins FROM 'INSERT INTO account SELECT id + 7000, CONCAT(email, 7), visits FROM account WHERE id = 1'")
+	mustExec(t, a, "EXECUTE ins")
+	expect(t, rows(t, a, "SELECT COUNT(*) FROM account WHERE id = 7001"), "1")
 	// The update may use the columns of the INSERT's SELECT.
 	affected("INSERT INTO account (id, email, visits) SELECT id, email, 0 FROM plain_copy p ON DUPLICATE KEY UPDATE visits = p.visits * 10", 4)
 	expect(t, rows(t, a, "SELECT id, visits FROM account WHERE id IN (200, 201) ORDER BY id"), "200|30", "201|40")
@@ -1066,6 +1073,8 @@ func TestMultiTableDML(t *testing.T) {
 	expectErr(t, err, 1093)
 	affected("UPDATE customer c SET name = 'Alice' WHERE c.id IN (SELECT id FROM (SELECT id FROM customer) d)", 0)
 
+	// INSERT ... SELECT with an omitted AUTO_INCREMENT key and repeated column names.
+	affected("INSERT INTO customer (name, city) SELECT c1.name, c2.name FROM customer c1, customer c2 WHERE c1.id = 1 AND c2.id = 1", 1)
 	// Moving keys of one target, with values from the joined table.
 	affected("UPDATE orders o JOIN customer c ON o.customer_id = c.id SET o.id = o.id + c.id * 100 WHERE c.name = 'Alice'", 2)
 	expect(t, rows(t, a, "SELECT id FROM orders ORDER BY id"), "110", "111")
@@ -1087,6 +1096,9 @@ func TestSchemaChanges(t *testing.T) {
 	mustExec(t, integ, "ALTER TABLE pfx DROP INDEX k, ADD INDEX (code(3), n)")
 	mustExec(t, a, "INSERT INTO pfx VALUES ('abcdef', 1)")
 	expect(t, rows(t, a, "SELECT n FROM pfx WHERE code = 'abcdef'"), "1")
+	// Unnamed indexes are named like MySQL names them.
+	mustExec(t, integ, "ALTER TABLE pfx ADD INDEX (n), ADD INDEX (n)")
+	mustExec(t, integ, "ALTER TABLE pfx DROP INDEX code, DROP INDEX n, DROP INDEX n_2")
 
 	// Columns: the schema is shared, data stays per branch.
 	mustExec(t, integ, "ALTER TABLE customer ADD COLUMN phone VARCHAR(20) NULL AFTER name")
@@ -1461,6 +1473,12 @@ func TestLogicalViews(t *testing.T) {
 	expectErr(t, err, 1348)
 	_, err = a.ExecContext(ctx, "INSERT INTO renamed VALUES (78, 'x', 'Utrecht', 79)")
 	expectErr(t, err, 1471)
+	mustExec(t, a, "CREATE ALGORITHM=TEMPTABLE VIEW tmpv AS SELECT * FROM customer")
+	_, err = a.ExecContext(ctx, "UPDATE tmpv SET name = 'x'")
+	expectErr(t, err, 1288)
+	mustExec(t, a, "CREATE VIEW checked AS SELECT * FROM customer WHERE city = 'Utrecht' WITH CHECK OPTION")
+	_, err = a.ExecContext(ctx, "UPDATE checked SET city = 'Delft'")
+	expectErr(t, err, 1235) // refused rather than written without the check
 	r = mustExec(t, a, "DELETE FROM renamed WHERE label LIKE 'Viewed%'")
 	if n, _ := r.RowsAffected(); n != 1 {
 		t.Fatalf("DELETE through a renaming view: %d rows", n)

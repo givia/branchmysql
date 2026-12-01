@@ -688,6 +688,12 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 		return s.admin(sql)
 	}
 	stmts, _, err := s.parser.Parse(sql, "", "")
+	if err != nil && plainCheckOption.MatchString(sql) {
+		// The TiDB parser wants CASCADED or LOCAL; CASCADED is MySQL's default.
+		if st2, _, err2 := s.parser.Parse(plainCheckOption.ReplaceAllString(sql, "WITH CASCADED CHECK OPTION"), "", ""); err2 == nil {
+			stmts, err = st2, nil
+		}
+	}
 	if err != nil {
 		// The parser does not know every MySQL construct. Statements it cannot
 		// parse are passed through only if they cannot touch branched tables.
@@ -1125,6 +1131,8 @@ func (s *Session) explainVariant(sql string, args []any, binary bool) (*mysql.Re
 	}
 	return r, true, err
 }
+
+var plainCheckOption = regexp.MustCompile(`(?i)\bWITH\s+CHECK\s+OPTION\b`)
 
 var consistentSnapshot = regexp.MustCompile(`(?i)WITH\s+CONSISTENT\s+SNAPSHOT`)
 
