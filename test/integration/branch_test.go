@@ -2200,6 +2200,9 @@ func TestTablesWithoutPrimaryKey(t *testing.T) {
 		t.Fatalf("SHOW CREATE TABLE leaks the row id: %s", ddl)
 	}
 	expect(t, rows(t, a, "SELECT COUNT(*) FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'log'"), "0")
+	expect(t, rows(t, a, "SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'log'"), "1")
+	_, err := a.ExecContext(ctx, "DROP VIEW log")
+	expectErr(t, err, 1347)
 	// Like MySQL's invisible columns, the row id can be named explicitly.
 	expect(t, rows(t, a, "SELECT COUNT(DISTINCT _bm_rowid) FROM log"), "3")
 	_ = ctx

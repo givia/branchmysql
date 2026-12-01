@@ -343,15 +343,22 @@ func (s *Session) infoSchema(table string) string {
 				uniq = append(uniq, fmt.Sprintf("(%s, %s)", lit(n), lit(u.Name)))
 			}
 		}
+		seqExpr := "SEQ_IN_INDEX"
+		if len(seq) > 0 {
+			seqExpr = fmt.Sprintf("IF(TABLE_SCHEMA = %s, CASE %s ELSE SEQ_IN_INDEX END, SEQ_IN_INDEX)", db, strings.Join(seq, " "))
+		}
+		if len(keep) == 0 {
+			keep = append(keep, "(NULL, NULL, NULL)")
+		}
 		nonUnique := "NON_UNIQUE"
 		if len(uniq) > 0 {
 			nonUnique = fmt.Sprintf("IF(TABLE_SCHEMA = %s AND (TABLE_NAME, INDEX_NAME) IN (%s), 0, NON_UNIQUE)", db, strings.Join(uniq, ", "))
 		}
 		return fmt.Sprintf("SELECT TABLE_CATALOG, TABLE_SCHEMA, TABLE_NAME, %s AS NON_UNIQUE, INDEX_SCHEMA, INDEX_NAME, "+
-			"IF(TABLE_SCHEMA = %s, CASE %s ELSE SEQ_IN_INDEX END, SEQ_IN_INDEX) AS SEQ_IN_INDEX, COLUMN_NAME, `COLLATION`, CARDINALITY, SUB_PART, PACKED, "+
+			"%s AS SEQ_IN_INDEX, COLUMN_NAME, `COLLATION`, CARDINALITY, SUB_PART, PACKED, "+
 			"NULLABLE, INDEX_TYPE, `COMMENT`, INDEX_COMMENT, IS_VISIBLE, EXPRESSION FROM information_schema.STATISTICS "+
 			"WHERE NOT (TABLE_SCHEMA = %s AND TABLE_NAME IN (%s)) OR (TABLE_NAME, INDEX_NAME, COLUMN_NAME) IN (%s)",
-			nonUnique, db, strings.Join(seq, " "), db, in, strings.Join(keep, ", "))
+			nonUnique, seqExpr, db, in, strings.Join(keep, ", "))
 	case "key_column_usage":
 		var extra []string
 		for _, n := range names {

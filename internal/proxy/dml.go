@@ -2774,7 +2774,16 @@ func (s *Session) ambiguousUpsert(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.
 		return nil
 	}
 	sel, ok := n.Select.(*ast.SelectStmt)
-	if !ok || sel.From == nil {
+	if !ok || sel.From == nil || sel.GroupBy != nil || sel.Distinct {
+		return nil // the SELECT's columns can't be referred to: no ambiguity
+	}
+	agg := false
+	for _, f := range sel.Fields.Fields {
+		if f.Expr != nil {
+			f.Expr.Accept(&aggFinder{found: &agg})
+		}
+	}
+	if agg {
 		return nil
 	}
 	var srcs []*source

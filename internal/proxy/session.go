@@ -749,7 +749,9 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 		// INSERT ... AS alias [(cols)] ON DUPLICATE KEY UPDATE (MySQL 8.0.19
 		// row aliases), unknown to the TiDB parser: parse without the alias,
 		// then point alias.col at VALUES(col).
-		if st2, ok := s.parseRowAlias(sql); ok {
+		if st2, ok, aerr := s.parseRowAlias(sql); aerr != nil {
+			return nil, aerr
+		} else if ok {
 			stmts, err = st2, nil
 		}
 	}
@@ -987,6 +989,11 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 		}
 	case *ast.DropTableStmt:
 		if n.IsView {
+			for _, tn := range n.Tables {
+				if x.ManagedTable(tn) != nil {
+					return nil, mysql.NewError(1347, fmt.Sprintf("'%s.%s' is not VIEW", s.db, tn.Name.O))
+				}
+			}
 			for _, tn := range n.Tables {
 				if x.LogicalView(tn) != nil {
 					return s.doDropViews(x, n, sql)
@@ -1906,10 +1913,10 @@ func (s *Session) collectWarnings(r *mysql.Result) {
 
 var rowAlias = regexp.MustCompile("(?is)\\s+AS\\s+(`[^`]+`|[A-Za-z_][A-Za-z0-9_$]*)\\s*(\\(([^()]*)\\))?\\s+(ON\\s+DUPLICATE\\s+KEY\\s+UPDATE\\b)")
 
-func (s *Session) parseRowAlias(sql string) ([]ast.StmtNode, bool) {
+func (s *Session) parseRowAlias(sql string) ([]ast.StmtNode, bool, error) {
 	m := rowAlias.FindStringSubmatchIndex(sql)
 	if m == nil {
-		return nil, false
+		return nil, false, nil
 	}
 	alias := strings.Trim(sql[m[2]:m[3]], "`")
 	var colAliases []string
@@ -1921,11 +1928,14 @@ func (s *Session) parseRowAlias(sql string) ([]ast.StmtNode, bool) {
 	stripped := sql[:m[0]] + " " + sql[m[8]:]
 	stmts, _, err := s.parser.Parse(stripped, "", "")
 	if err != nil || len(stmts) != 1 {
-		return nil, false
+		return nil, false, nil
 	}
 	ins, ok := stmts[0].(*ast.InsertStmt)
 	if !ok || len(ins.OnDuplicate) == 0 {
-		return nil, false
+		return nil, false, nil
+	}
+	if _, tn := tableSourceOf(ins.Table); tn != nil && strings.EqualFold(tn.Name.O, alias) {
+		return nil, false, mysql.NewError(1066, fmt.Sprintf("Not unique table/alias: '%s'", alias))
 	}
 	// alias column -> table column (by position for a column alias list)
 	cols := map[string]string{}
@@ -1942,7 +1952,7 @@ func (s *Session) parseRowAlias(sql string) ([]ast.StmtNode, bool) {
 	}
 	if colAliases != nil {
 		if len(colAliases) != len(target) {
-			return nil, false
+			return nil, false, nil
 		}
 		for i, a := range colAliases {
 			cols[strings.ToLower(a)] = target[i]
@@ -1953,7 +1963,7 @@ func (s *Session) parseRowAlias(sql string) ([]ast.StmtNode, bool) {
 		e, _ := a.Expr.Accept(v)
 		a.Expr = e.(ast.ExprNode)
 	}
-	return stmts, !v.bad
+	return stmts, !v.bad, nil
 }
 
 type rowAliasBinder struct {
