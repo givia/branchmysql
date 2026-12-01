@@ -180,8 +180,11 @@ working; `SHOW CREATE VIEW` shows the original definition. **Merge views**
 (one table, no aggregation/DISTINCT/LIMIT/window, plain columns, WHERE
 subqueries not reading the base table) are updatable: in an INSERT, UPDATE or
 DELETE target position the view becomes its base table and its WHERE is added
-to the statement, so the normal branched write path applies. Other views give
-MySQL's "not updatable" error.
+to the statement, so the normal branched write path applies. Views that
+rename columns (column lists, aliases) or compute some are writable too:
+references are translated to the base columns; assigning a computed column
+gives 1348 and INSERT without a column list into such a view 1471, as in
+MySQL. Other views give MySQL's "not updatable" error.
 
 ## 5. Transactions
 

@@ -58,6 +58,11 @@ worker() {
   until docker exec "$db" mysql -uroot -h127.0.0.1 -e "SELECT 1" >/dev/null 2>&1; do sleep 1; done
   sql() { docker exec "$db" mysql -uroot -h127.0.0.1 -e "$1"; }
   sql "CREATE DATABASE IF NOT EXISTS bm_unused"
+  # What mysql-test-run.pl's bootstrap provides and the tests call.
+  sql "CREATE DATABASE IF NOT EXISTS mtr;
+    CREATE TABLE IF NOT EXISTS mtr.test_suppressions (pattern VARCHAR(255));
+    CREATE PROCEDURE mtr.add_suppression(pattern VARCHAR(255)) INSERT INTO mtr.test_suppressions VALUES (pattern);
+    CREATE PROCEDURE mtr.check_warnings(OUT result INT) SET result = 0;"
 
   proxy() { # name, extra env...
     local name=$1; shift
@@ -91,7 +96,7 @@ worker() {
     local stmts
     stmts=$(docker exec "$db" mysql -uroot -h127.0.0.1 -N -e "
       SELECT CONCAT('DROP DATABASE \`', SCHEMA_NAME, '\`;') FROM information_schema.SCHEMATA
-        WHERE SCHEMA_NAME NOT IN ('mysql','information_schema','performance_schema','sys','bm_unused','bm_meta_pass');
+        WHERE SCHEMA_NAME NOT IN ('mysql','information_schema','performance_schema','sys','bm_unused','bm_meta_pass','mtr');
       SELECT CONCAT('DROP USER \'', User, '\'@\'', Host, '\';') FROM mysql.user
         WHERE User NOT IN ('root','mysql.sys','mysql.session','mysql.infoschema');")
     sql "$stmts CREATE DATABASE test;" >/dev/null

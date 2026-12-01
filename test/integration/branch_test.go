@@ -1414,6 +1414,22 @@ func TestLogicalViews(t *testing.T) {
 	}
 	mustExec(t, a, "INSERT INTO few SELECT id + 100, 3, amount FROM cheap")
 	expect(t, rows(t, a, "SELECT id, amount FROM few ORDER BY id"), "12|500", "111|50", "113|20")
+
+	// Views that rename and compute columns: renamed ones are writable,
+	// computed ones are not (1348), INSERT without a column list needs all (1471).
+	mustExec(t, a, "CREATE VIEW renamed (cid, label, town, plus1) AS SELECT id, name, city, id + 1 FROM customer WHERE city = 'Utrecht'")
+	mustExec(t, a, "INSERT INTO renamed (cid, label, town) VALUES (77, 'Viewed', 'Utrecht')")
+	mustExec(t, a, "UPDATE renamed SET label = CONCAT(label, '*') WHERE plus1 = 78")
+	expect(t, rows(t, a, "SELECT name, city FROM customer WHERE id = 77"), "Viewed*|Utrecht")
+	expect(t, rows(t, a, "SELECT label, plus1 FROM renamed WHERE cid = 77"), "Viewed*|78")
+	_, err = a.ExecContext(ctx, "UPDATE renamed SET plus1 = 5")
+	expectErr(t, err, 1348)
+	_, err = a.ExecContext(ctx, "INSERT INTO renamed VALUES (78, 'x', 'Utrecht', 79)")
+	expectErr(t, err, 1471)
+	r = mustExec(t, a, "DELETE FROM renamed WHERE label LIKE 'Viewed%'")
+	if n, _ := r.RowsAffected(); n != 1 {
+		t.Fatalf("DELETE through a renaming view: %d rows", n)
+	}
 }
 
 func TestRangeLocks(t *testing.T) {
