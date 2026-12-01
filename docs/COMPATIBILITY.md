@@ -10,7 +10,7 @@ commit that adds or updates this file.
 | TPC-H differential (`test/tpch`) | 22 TPC-H queries on several branches after random write histories, compared row for row with plain MySQL | 0 mismatches |
 | go-sql-driver/mysql's own test suite | a complete driver's expectations of a MySQL server | 166 of 167, same as direct |
 | `mysql` 8.4 CLI (`scripts/cli-acceptance.sh`) | the specification's examples with the stock client | all steps pass |
-| Driver smoke tests (`test/drivers`) | PyMySQL; MySQL Connector/Python (text and prepared); Connector/J 9.1 (client- and server-side prepared statements, batches, generated keys, `DatabaseMetaData`) | all pass |
+| Driver smoke tests (`test/drivers`) | PyMySQL; MySQL Connector/Python (text and prepared); Connector/J 9.1 (client- and server-side prepared statements, batches, generated keys, `DatabaseMetaData`); Node.js `mysql2` (query and prepared `execute`, JSON) | all pass |
 | MySQL's `mysql-test` files (`test/mtr`) | MySQL's own regression tests, three ways | see below |
 
 ## TPC-H differential test
@@ -42,7 +42,8 @@ the server).
 ## Driver smoke tests
 
 `test/drivers/smoke.py` (PyMySQL and Connector/Python) and
-`test/drivers/run-jdbc.sh` (Connector/J) run a short application-like
+`test/drivers/run-jdbc.sh` (Connector/J) and `test/drivers/smoke.mjs`
+(Node.js `mysql2`) run a short application-like
 session through a branch: parameters, `executemany` / JDBC batches,
 generated keys, DECIMAL / DATETIME / UTF-8 values, result metadata,
 transactions with rollback (drivers turn autocommit off), `DatabaseMetaData`
