@@ -70,6 +70,7 @@ type Session struct {
 	writeDepth      int               // nesting of writeTx (statements built from others)
 	ignoreErrs      bool              // running UPDATE/DELETE IGNORE
 	tableLocks      map[string]string // LOCK TABLES in effect: table -> READ/WRITE
+	weights         map[string]string // collation weights of string key values
 
 	// Warnings of the user's statement when the proxy ran statements of its
 	// own after it (COMMIT, checks, ALTER for auto-manage): MySQL's

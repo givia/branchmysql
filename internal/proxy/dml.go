@@ -115,8 +115,11 @@ func (s *Session) lockKeys(t *catalog.Table, keys []key) error {
 	}
 	seen := map[string]bool{}
 	var enc []string
+	if err := s.warmWeights(t, keys); err != nil {
+		return err
+	}
 	for _, k := range keys {
-		h := hex.EncodeToString(lockKey(k))
+		h := hex.EncodeToString([]byte(s.kid(t, k)))
 		if !seen[h] {
 			seen[h] = true
 			enc = append(enc, h)
@@ -145,8 +148,11 @@ func (s *Session) lockKeys(t *catalog.Table, keys []key) error {
 func (s *Session) lockKeysShared(t *catalog.Table, keys []key) error {
 	seen := map[string]bool{}
 	var enc []string
+	if err := s.warmWeights(t, keys); err != nil {
+		return err
+	}
 	for _, k := range keys {
-		h := hex.EncodeToString(lockKey(k))
+		h := hex.EncodeToString([]byte(s.kid(t, k)))
 		if !seen[h] {
 			seen[h] = true
 			enc = append(enc, h)
@@ -983,8 +989,11 @@ func (s *Session) insertRows(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table
 		if err != nil {
 			return nil, err
 		}
+		if err := s.warmWeights(t, existing); err != nil {
+			return nil, err
+		}
 		for _, k := range existing {
-			visible[string(lockKey(k))] = true
+			visible[s.kid(t, k)] = true
 		}
 	}
 	keep := make([]bool, len(n.Lists))
@@ -998,14 +1007,14 @@ func (s *Session) insertRows(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table
 		if n.IsReplace && k != nil {
 			// The same key twice in one REPLACE: MySQL deletes the first new
 			// row again (1 insert + 1 delete) and inserts the second.
-			if prev, ok := replaced[string(lockKey(k))]; ok {
+			if prev, ok := replaced[s.kid(t, k)]; ok {
 				keep[prev] = false
 				deleted += 2
 			}
-			replaced[string(lockKey(k))] = r
+			replaced[s.kid(t, k)] = r
 		}
 		var conflicts []key
-		if k != nil && visible[string(lockKey(k))] {
+		if k != nil && visible[s.kid(t, k)] {
 			conflicts = append(conflicts, k)
 		}
 		if upsert || n.IsReplace || n.IgnoreErr {
@@ -1017,22 +1026,22 @@ func (s *Session) insertRows(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table
 				if err != nil {
 					return nil, err
 				}
-				if m != nil && (k == nil || string(lockKey(m)) != string(lockKey(k))) {
+				if m != nil && (k == nil || s.kid(t, m) != s.kid(t, k)) {
 					conflicts = append(conflicts, m)
 				}
 			}
 		}
 		if k != nil && !upsert && !n.IsReplace {
-			if seen[string(lockKey(k))] {
+			if seen[s.kid(t, k)] {
 				conflicts = append(conflicts, k) // same key twice in one statement
 			}
-			seen[string(lockKey(k))] = true
+			seen[s.kid(t, k)] = true
 		}
 		switch {
 		case len(conflicts) == 0:
 		case upsert:
 			target := conflicts[0]
-			if k == nil || string(lockKey(target)) != string(lockKey(k)) {
+			if k == nil || s.kid(t, target) != s.kid(t, k) {
 				// Conflict on a UNIQUE key: aim the row at that row's key, so
 				// the native ON DUPLICATE KEY UPDATE fires on it.
 				for i, p := range t.PK {
@@ -1055,7 +1064,7 @@ func (s *Session) insertRows(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table
 		case n.IgnoreErr:
 			keep[r] = false
 		default:
-			if string(lockKey(conflicts[0])) == string(lockKey(keys[r])) || keys[r] == nil {
+			if s.kid(t, conflicts[0]) == s.kid(t, keys[r]) || keys[r] == nil {
 				return nil, dupError(t, conflicts[0])
 			}
 			return nil, s.uniqueDupError(x, t, row, colIdx)
@@ -1961,10 +1970,10 @@ func (s *Session) doUpdateKeysFrom(x *rewrite.Ctx, n *ast.UpdateStmt, t *catalog
 			for j := range k {
 				k[j], _ = r.GetString(i, j)
 			}
-			if seenKey[string(lockKey(k))] {
+			if seenKey[s.kid(t, k)] {
 				continue
 			}
-			seenKey[string(lockKey(k))] = true
+			seenKey[s.kid(t, k)] = true
 			oldKeys = append(oldKeys, k)
 			nk := make(key, np)
 			for j, pcol := range t.PK {
@@ -2034,14 +2043,17 @@ func (s *Session) doUpdateKeysFrom(x *rewrite.Ctx, n *ast.UpdateStmt, t *catalog
 		if err != nil {
 			return nil, err
 		}
+		if err := s.warmWeights(t, present); err != nil {
+			return nil, err
+		}
 		for _, k := range present {
-			occupied[string(lockKey(k))] = true
+			occupied[s.kid(t, k)] = true
 		}
 		var skipped uint64
 		keptRows, keptOld, keptNew := rows[:0:0], oldKeys[:0:0], newKeys[:0:0]
 		var keptChanged []bool
 		for i := range rows {
-			ok, nk := string(lockKey(oldKeys[i])), string(lockKey(newKeys[i]))
+			ok, nk := s.kid(t, oldKeys[i]), s.kid(t, newKeys[i])
 			if ok != nk {
 				if occupied[nk] {
 					if !n.IgnoreErr {
@@ -2090,7 +2102,7 @@ func (s *Session) doUpdateKeysFrom(x *rewrite.Ctx, n *ast.UpdateStmt, t *catalog
 		// follow the key, RESTRICT refuses
 		var moves [][2]key
 		for i := range oldKeys {
-			if string(lockKey(keptNew[i])) != string(lockKey(oldKeys[i])) {
+			if s.kid(t, keptNew[i]) != s.kid(t, oldKeys[i]) {
 				moves = append(moves, [2]key{oldKeys[i], keptNew[i]})
 			}
 		}
@@ -2530,4 +2542,78 @@ func (f *selfRefFinder) Leave(n ast.Node) (ast.Node, bool) {
 		f.depth--
 	}
 	return n, true
+}
+
+// Key identity. Keys are compared (and locked) by their collation weight for
+// string key columns with a non-binary collation, as MySQL compares them:
+// 'abc' and 'ABC' are one logical row under a _ci collation.
+
+func needsWeights(t *catalog.Table) bool {
+	for _, c := range t.PKCollation {
+		if c != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// kid is a key's identity in t (the lock key of its weighed form).
+func (s *Session) kid(t *catalog.Table, k key) string {
+	if !needsWeights(t) || len(k) != len(t.PK) || (len(k) == 1 && k[0] == lockTablesKey[0]) {
+		return string(lockKey(k))
+	}
+	if err := s.warmWeights(t, []key{k}); err != nil {
+		return string(lockKey(k))
+	}
+	w := make(key, len(k))
+	for i, v := range k {
+		w[i] = v
+		if c := t.PKCollation[i]; c != "" {
+			w[i] = "\x00w" + s.weights[c+"\x00"+v]
+		}
+	}
+	return string(lockKey(w))
+}
+
+// warmWeights computes the missing collation weights of keys' string parts
+// with one query.
+func (s *Session) warmWeights(t *catalog.Table, keys []key) error {
+	if !needsWeights(t) {
+		return nil
+	}
+	if s.weights == nil || len(s.weights) > 100000 {
+		s.weights = map[string]string{}
+	}
+	var exprs, ids []string
+	seen := map[string]bool{}
+	for _, k := range keys {
+		if len(k) != len(t.PK) || (len(k) == 1 && k[0] == lockTablesKey[0]) {
+			continue
+		}
+		for i, v := range k {
+			c := t.PKCollation[i]
+			id := c + "\x00" + v
+			if c == "" || seen[id] {
+				continue
+			}
+			if _, ok := s.weights[id]; ok {
+				continue
+			}
+			seen[id] = true
+			cs := strings.SplitN(c, "_", 2)[0]
+			exprs = append(exprs, fmt.Sprintf("HEX(WEIGHT_STRING(CONVERT(X'%s' USING %s) COLLATE %s))", hex.EncodeToString([]byte(v)), cs, c))
+			ids = append(ids, id)
+		}
+	}
+	for i := 0; i < len(exprs); i += 500 {
+		j := min(i+500, len(exprs))
+		r, err := s.be.Execute("SELECT " + strings.Join(exprs[i:j], ", "))
+		if err != nil {
+			return err
+		}
+		for c := i; c < j; c++ {
+			s.weights[ids[c]], _ = r.GetString(0, c-i)
+		}
+	}
+	return nil
 }

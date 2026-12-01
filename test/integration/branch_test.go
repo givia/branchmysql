@@ -2015,3 +2015,27 @@ func TestCallMultiResults(t *testing.T) {
 	// The connection stays usable.
 	expect(t, rows(t, a, "SELECT COUNT(*) FROM customer"), "5")
 }
+
+func TestCaseInsensitiveKeys(t *testing.T) {
+	e := newEnv(t, "bm_ci", defaultOpts(), []string{
+		`CREATE TABLE code (c VARCHAR(10) NOT NULL PRIMARY KEY, v INT)`,
+		`INSERT INTO code VALUES ('abc', 1), ('Éte', 2)`,
+	}, "code")
+	ctx := context.Background()
+	integ := e.conn(t, "")
+	mustExec(t, integ, "BRANCH CREATE A")
+	a := e.conn(t, "A")
+	// Keys equal under the column's collation are the same row, as in MySQL.
+	_, err := a.ExecContext(ctx, "INSERT INTO code VALUES ('ABC', 2)")
+	expectErr(t, err, 1062)
+	_, err = a.ExecContext(ctx, "INSERT INTO code VALUES ('ete', 3)") // accent-insensitive (0900_ai_ci)
+	expectErr(t, err, 1062)
+	mustExec(t, a, "INSERT INTO code VALUES ('ABC', 9) ON DUPLICATE KEY UPDATE v = 10")
+	expect(t, rows(t, a, "SELECT c, v FROM code ORDER BY v"), "Éte|2", "abc|10")
+	mustExec(t, a, "UPDATE code SET c = 'ABD' WHERE c = 'ABC'")
+	_, err = a.ExecContext(ctx, "UPDATE code SET c = 'ETE' WHERE c = 'abd'")
+	expectErr(t, err, 1062)
+	mustExec(t, a, "REPLACE INTO code VALUES ('abd', 11)")
+	expect(t, rows(t, a, "SELECT c, v FROM code ORDER BY v"), "Éte|2", "abd|11")
+	expect(t, rows(t, integ, "SELECT c, v FROM code ORDER BY v"), "abc|1", "Éte|2")
+}

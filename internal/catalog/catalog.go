@@ -69,6 +69,9 @@ type Table struct {
 	// PKNoDefault marks PK columns without any default (MySQL then uses the
 	// type's implicit default, 0 or '', or fails in strict mode).
 	PKNoDefault []bool
+	// PKCollation is each PK column's collation ("" for numeric and binary
+	// columns): string keys equal under it are the same logical row.
+	PKCollation []string
 	// Uniques are the table's logical UNIQUE keys. Physically they are plain
 	// indexes (several versions of a row share the value); the proxy enforces
 	// uniqueness among the rows visible in each branch.
@@ -606,6 +609,7 @@ type colInfo struct {
 	generated                         bool
 	def                               *string
 	noDefault                         bool
+	collation                         string
 }
 
 type indexInfo struct {
@@ -617,7 +621,7 @@ type indexInfo struct {
 }
 
 func describeColumns(conn *client.Conn, db, table string) ([]colInfo, error) {
-	r, err := conn.Execute(`SELECT COLUMN_NAME, DATA_TYPE, EXTRA, COLUMN_TYPE, GENERATION_EXPRESSION, COLUMN_DEFAULT
+	r, err := conn.Execute(`SELECT COLUMN_NAME, DATA_TYPE, EXTRA, COLUMN_TYPE, GENERATION_EXPRESSION, COLUMN_DEFAULT, COLLATION_NAME
 		FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
 		ORDER BY ORDINAL_POSITION`, db, table)
 	if err != nil {
@@ -638,6 +642,7 @@ func describeColumns(conn *client.Conn, db, table string) ([]colInfo, error) {
 			ci.def = &d
 		}
 		ci.noDefault = isNull && !strings.Contains(strings.ToLower(ci.extra), "auto_increment")
+		ci.collation, _ = r.GetString(i, 6)
 		cols = append(cols, ci)
 	}
 	if len(cols) == 0 {
@@ -720,6 +725,11 @@ func describeManaged(conn *client.Conn, db, name string, pk []string, uniques []
 		t.PKKind = append(t.PKKind, k)
 		t.PKDefault = append(t.PKDefault, ci.def)
 		t.PKNoDefault = append(t.PKNoDefault, ci.noDefault)
+		coll := ""
+		if k == KeyString && ci.collation != "binary" {
+			coll = ci.collation
+		}
+		t.PKCollation = append(t.PKCollation, coll)
 	}
 	for _, u := range uniques {
 		for _, c := range u.Cols {

@@ -293,10 +293,11 @@ deletes records no transaction holds (`SKIP LOCKED`) every minute.
    UNIQUE values) succeed. Under concurrency an upsert can fail with 1062
    where MySQL would have updated (two sessions inserting the same new UNIQUE
    value through `ON DUPLICATE KEY UPDATE` at the same time).
-4. **String primary keys under case-insensitive collations.** PK lock keys
-   use the value's bytes, so `'a'` and `'A'` take different locks while MySQL
-   treats them as equal. Integer keys are exact; UNIQUE keys use collation
-   weights and are exact.
+4. **String primary keys** are compared and locked by their collation
+   weight (`WEIGHT_STRING`, computed by MySQL in one query per statement and
+   cached), so `'abc'`, `'ABC'` and `'Abç'` are one logical row under
+   `utf8mb4_0900_ai_ci`, as in MySQL. Binary and numeric keys compare
+   exactly.
 5. **Stored routines, existing triggers and pre-existing physical views**
    bypass rewriting. The TiDB parser can't parse `CREATE PROCEDURE … BEGIN …
    END`. Logical views are expanded per read (no materialization).
