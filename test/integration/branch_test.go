@@ -1847,3 +1847,91 @@ func TestLoadData(t *testing.T) {
 		t.Fatal("LOAD DATA LOCAL into a branched table succeeded")
 	}
 }
+
+func TestCallMultiResults(t *testing.T) {
+	e := newEnv(t, "bm_call", defaultOpts(), shopSchema, "customer", "orders")
+	mustExec(t, e.backend, "CREATE PROCEDURE two_sets() BEGIN SELECT 1 AS a; SELECT 'x' AS b, 2 AS c; END")
+	mustExec(t, e.backend, "CREATE PROCEDURE three_plus(x INT) BEGIN SELECT x + 3; END")
+	a := e.conn(t, "")
+	r, err := a.QueryContext(context.Background(), "CALL two_sets()")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sets [][]string
+	for {
+		var got []string
+		cols, _ := r.Columns()
+		for r.Next() {
+			vals := make([]sql.NullString, len(cols))
+			ptrs := make([]any, len(cols))
+			for i := range vals {
+				ptrs[i] = &vals[i]
+			}
+			if err := r.Scan(ptrs...); err != nil {
+				t.Fatal(err)
+			}
+			var parts []string
+			for _, v := range vals {
+				parts = append(parts, v.String)
+			}
+			got = append(got, strings.Join(parts, "|"))
+		}
+		sets = append(sets, got)
+		if !r.NextResultSet() {
+			break
+		}
+	}
+	if err := r.Err(); err != nil {
+		t.Fatal(err)
+	}
+	r.Close()
+	if fmt.Sprint(sets) != "[[1] [x|2]]" {
+		t.Fatalf("result sets: %v", sets)
+	}
+	// Stored program definitions in a multi-statement query (not parseable
+	// by the proxy, touching no branched table) run natively.
+	db, err := sql.Open("mysql", fmt.Sprintf("app:secret@tcp(%s)/%s?multiStatements=true", e.addr, e.db))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("DROP PROCEDURE IF EXISTS three; CREATE PROCEDURE three() BEGIN DECLARE x INT DEFAULT 3; SELECT x; END"); err != nil {
+		t.Fatal(err)
+	}
+	var three int
+	if err := db.QueryRow("CALL three()").Scan(&three); err != nil || three != 3 {
+		t.Fatalf("CALL three(): %v %v", three, err)
+	}
+	// Prepared CALL with several result sets.
+	stmt, err := db.Prepare("CALL two_sets()")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.Close()
+	for i := 0; i < 2; i++ {
+		pr, err := stmt.Query()
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for {
+			for pr.Next() {
+				n++
+			}
+			if !pr.NextResultSet() {
+				break
+			}
+		}
+		pr.Close()
+		if n != 2 {
+			t.Fatalf("prepared CALL: %d rows over all result sets, want 2", n)
+		}
+	}
+	var echo int
+	if err := db.QueryRow("CALL three_plus(?)", 39).Scan(&echo); err != nil || echo != 42 {
+		t.Fatalf("CALL three_plus(?): %v %v", echo, err)
+	}
+	expect(t, rows(t, a, "SELECT 1"), "1")
+	// The connection stays usable.
+	expect(t, rows(t, a, "SELECT COUNT(*) FROM customer"), "5")
+}

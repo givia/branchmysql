@@ -49,10 +49,12 @@ type Session struct {
 	txWrites   map[string]*catalog.Table
 	beConnID   int64
 
-	multiStmts bool // client enabled multi-statement queries
-	sqlPrep    map[string]*sqlPrepared
-	sqlMode    string // session sql_mode as text
-	fkChecks   bool   // @@foreign_key_checks
+	multiStmts   bool
+	multiResults bool                // client accepts several results per query (CALL)
+	pendingMulti *server.MultiResult // results of a prepared CALL // client enabled multi-statement queries
+	sqlPrep      map[string]*sqlPrepared
+	sqlMode      string // session sql_mode as text
+	fkChecks     bool   // @@foreign_key_checks
 
 	// Isolation as the application set it. The backend transaction always
 	// runs at READ COMMITTED (the proxy's own reads need the latest committed
@@ -124,6 +126,7 @@ func (s *Session) init(c *server.Conn) error {
 	s.touch()
 	s.multiStmts = c.HasCapability(mysql.CLIENT_MULTI_STATEMENTS)
 	foundRows := c.HasCapability(mysql.CLIENT_FOUND_ROWS)
+	s.multiResults = c.HasCapability(mysql.CLIENT_MULTI_RESULTS)
 	clientTLS := c.HasCapability(mysql.CLIENT_SSL)
 	attrs := c.Attributes()
 	be, err := client.Connect(s.p.cfg.BackendAddr, s.p.cfg.BackendUser, s.p.cfg.BackendPassword, s.db, func(bc *client.Conn) error {
@@ -137,7 +140,14 @@ func (s *Session) init(c *server.Conn) error {
 			bc.UseSSL(true)
 		}
 		if foundRows {
-			return bc.SetCapability(mysql.CLIENT_FOUND_ROWS)
+			if err := bc.SetCapability(mysql.CLIENT_FOUND_ROWS); err != nil {
+				return err
+			}
+		}
+		if s.multiResults {
+			// CALL of procedures returning result sets (read with
+			// ExecuteMultiple, see callMulti).
+			return bc.SetCapability(mysql.CLIENT_MULTI_RESULTS)
 		}
 		return nil
 	})
@@ -293,15 +303,34 @@ func (s *Session) HandleMultiQuery(query string) any {
 		}
 		return r
 	}
-	if !s.multiStmts || isAdmin(query) {
+	if isAdmin(query) {
 		return single()
 	}
 	stmts, _, err := s.parser.Parse(query, "", "")
-	if err != nil || len(stmts) <= 1 {
+	if err != nil && s.multiStmts && strings.Contains(query, ";") && !s.mentionsManaged(query) {
+		// Not parseable (stored program bodies, ...) and touching no
+		// branched table: let MySQL split and run it.
+		return s.rawMulti(query)
+	}
+	if err != nil || len(stmts) == 0 || (len(stmts) > 1 && !s.multiStmts) {
 		return single()
+	}
+	if len(stmts) == 1 {
+		if _, ok := stmts[0].(*ast.CallStmt); !ok || !s.multiResults {
+			return single()
+		}
 	}
 	m := &server.MultiResult{}
 	for _, st := range stmts {
+		if _, ok := st.(*ast.CallStmt); ok && s.multiResults {
+			rs, err := s.callMulti(st.Text())
+			m.Results = append(m.Results, rs...)
+			if err != nil {
+				m.Err = err
+				break
+			}
+			continue
+		}
 		r, err := s.handle(st.Text(), nil, false)
 		if err != nil {
 			m.Err = err
@@ -317,6 +346,127 @@ func (s *Session) HandleMultiQuery(query string) any {
 		return m.Err
 	}
 	return m
+}
+
+// rawMulti runs a multi-statement text natively on the backend.
+func (s *Session) rawMulti(query string) any {
+	s.busy.Store(true)
+	defer func() { s.touch(); s.busy.Store(false) }()
+	s.pendingWarnings, s.keepWarnings = nil, false
+	if s.inTx {
+		// Statements inside may commit implicitly: publish first.
+		if _, err := s.commitTx(); err != nil {
+			return err
+		}
+	}
+	if err := s.be.SetMultiStatements(true); err != nil {
+		return err
+	}
+	defer func() {
+		if err := s.be.SetMultiStatements(false); err != nil {
+			s.broken = true
+		}
+	}()
+	m := &server.MultiResult{}
+	s.logf("SQL %s", query)
+	_, err := s.be.ExecuteMultiple(query, func(r *mysql.Result, err error) {
+		if err != nil {
+			m.Err = unwrapMyError(err)
+			return
+		}
+		r.Status = s.statusFlags()
+		m.Results = append(m.Results, r)
+	})
+	if err != nil && m.Err == nil {
+		m.Err = err
+	}
+	s.updateStatus()
+	if len(m.Results) == 0 {
+		return m.Err
+	}
+	return m
+}
+
+// TakePendingMulti hands the results of a prepared CALL to the server.
+func (s *Session) TakePendingMulti() *server.MultiResult {
+	m := s.pendingMulti
+	s.pendingMulti = nil
+	return m
+}
+
+// callBinary runs a prepared CALL, whose procedure may return several
+// result sets (binary rows), followed by a final OK.
+func (s *Session) callBinary(sql string) (*mysql.Result, error) {
+	if err := s.implicitBegin(); err != nil {
+		return nil, err
+	}
+	st, err := s.be.Prepare(sql)
+	if err != nil {
+		return nil, err
+	}
+	defer st.Close()
+	m := &server.MultiResult{}
+	err = st.ExecuteProcedureMultiResults(func(r *mysql.Result, err error) error {
+		if err != nil {
+			return err
+		}
+		m.Results = append(m.Results, r)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(m.Results) == 0 {
+		return &mysql.Result{}, nil
+	}
+	for _, r := range m.Results {
+		r.Status = s.statusFlags()
+	}
+	if len(m.Results) > 1 {
+		s.pendingMulti = m
+	}
+	return m.Results[0], nil
+}
+
+// callMulti runs CALL, whose procedure may return several result sets
+// followed by a final OK; each is passed on to the client.
+func (s *Session) callMulti(sql string) ([]*mysql.Result, error) {
+	s.busy.Store(true)
+	defer func() { s.touch(); s.busy.Store(false) }()
+	s.pendingWarnings, s.keepWarnings = nil, false
+	if err := s.implicitBegin(); err != nil {
+		return nil, err
+	}
+	x := s.ctx()
+	if st, err := x.ParseOne(sql); err == nil && s.touchesManaged(x, st) {
+		return nil, rewrite.Unsupported("CALL with branched tables in its arguments")
+	}
+	var out []*mysql.Result
+	var cerr error
+	s.logf("SQL %s", sql)
+	_, err := s.be.ExecuteMultiple(sql, func(r *mysql.Result, err error) {
+		if err != nil {
+			cerr = err
+			return
+		}
+		out = append(out, r)
+	})
+	if err == nil {
+		err = cerr
+	}
+	if err != nil {
+		err = unwrapMyError(err)
+		var me *mysql.MyError
+		if !errors.As(err, &me) && s.backendDead(err) {
+			s.broken = true
+		}
+		s.afterError(err)
+	}
+	for _, r := range out {
+		r.Status = s.statusFlags()
+	}
+	s.updateStatus()
+	return out, err
 }
 
 func (s *Session) statusFlags() uint16 {
@@ -466,6 +616,7 @@ func (s *Session) handle(sql string, args []any, binary bool) (r *mysql.Result, 
 		}
 	}()
 	s.pendingWarnings, s.keepWarnings = nil, false
+	s.pendingMulti = nil
 	for {
 		r, err = s.handle0(sql, args, binary)
 		var ra *retryAfter
@@ -565,6 +716,14 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 		return nil, err
 	}
 	switch n := st.(type) {
+	case *ast.CallStmt:
+		if binary && s.multiResults && !s.touchesManaged(x, st) {
+			out, err := x.Restore(n) // parameters bound as literals
+			if err != nil {
+				return nil, err
+			}
+			return s.callBinary(out)
+		}
 	case *ast.LockTablesStmt:
 		for _, tl := range n.TableLocks {
 			if x.ManagedTable(tl.Table) != nil {

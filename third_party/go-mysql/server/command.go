@@ -41,6 +41,13 @@ type MultiQueryHandler interface {
 	HandleMultiQuery(query string) any
 }
 
+// PendingMultiHandler (BranchMySQL patch): after COM_STMT_EXECUTE, a handler
+// may hand over several results (a CALL returning result sets) instead of
+// the single one HandleStmtExecute returned.
+type PendingMultiHandler interface {
+	TakePendingMulti() *MultiResult
+}
+
 // ReplicationHandler is for handlers that want to implement the replication protocol
 type ReplicationHandler interface {
 	// handle Replication command
@@ -134,6 +141,12 @@ func (c *Conn) dispatch(data []byte) any {
 		r, err := c.handleStmtExecute(data)
 		if err != nil {
 			return err
+		}
+		// BranchMySQL patch: a CALL may answer with several results.
+		if mh, ok := c.h.(PendingMultiHandler); ok {
+			if m := mh.TakePendingMulti(); m != nil {
+				return m
+			}
 		}
 		return r
 	case mysql.COM_STMT_CLOSE:

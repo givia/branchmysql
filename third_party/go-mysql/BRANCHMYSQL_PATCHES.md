@@ -35,3 +35,9 @@ nothing BranchMySQL builds depends on them.
    it, so the info of every backend OK packet was dropped before it could be
    forwarded; patch 5 alone was not enough). MySQL sends it length-prefixed
    even then, contrary to the protocol documentation (`string<EOF>`).
+7. `client/branchmysql.go` (`SetMultiStatements`): COM_SET_OPTION from the
+   client side, so the proxy can run a multi-statement text it cannot parse
+   (e.g. one containing `CREATE PROCEDURE ... BEGIN ... END`) natively.
+8. `server/command.go` (`PendingMultiHandler`): COM_STMT_EXECUTE can be
+   answered with several results (prepared `CALL` of a procedure returning
+   result sets).
