@@ -10,6 +10,7 @@ commit that adds or updates this file.
 | TPC-H differential (`test/tpch`) | 22 TPC-H queries on several branches after random write histories, compared row for row with plain MySQL | 0 mismatches |
 | go-sql-driver/mysql's own test suite | a complete driver's expectations of a MySQL server | 166 of 167, same as direct |
 | `mysql` 8.4 CLI (`scripts/cli-acceptance.sh`) | the specification's examples with the stock client | all steps pass |
+| Driver smoke tests (`test/drivers`) | PyMySQL; MySQL Connector/Python (text and prepared); Connector/J 9.1 (client- and server-side prepared statements, batches, generated keys, `DatabaseMetaData`) | all pass |
 | MySQL's `mysql-test` files (`test/mtr`) | MySQL's own regression tests, three ways | see below |
 
 ## TPC-H differential test
@@ -37,6 +38,16 @@ stored procedures, TLS, time zones, collations, connection attributes,
 Through the proxy: **166 of 167**; directly against MySQL: 166 of 167. The
 failing test in both cases is `TestLoadData` (`LOAD DATA LOCAL`, disabled on
 the server).
+
+## Driver smoke tests
+
+`test/drivers/smoke.py` (PyMySQL and Connector/Python) and
+`test/drivers/run-jdbc.sh` (Connector/J) run a short application-like
+session through a branch: parameters, `executemany` / JDBC batches,
+generated keys, DECIMAL / DATETIME / UTF-8 values, result metadata,
+transactions with rollback (drivers turn autocommit off), `DatabaseMetaData`
+`getColumns` / `getPrimaryKeys`, and a check that the root branch is
+untouched. They found two bugs (see below).
 
 ## MySQL's own regression suite
 
@@ -126,7 +137,9 @@ In the proxy:
   different rows to the proxy: inserting one shadowed the other instead of
   failing with 1062;
 * a native multi-statement query left a packet unread and dropped the
-  connection; a prepared `CALL` with several result sets broke the protocol.
+  connection; a prepared `CALL` with several result sets broke the protocol;
+* the handshake reported autocommit off, so PyMySQL's `rollback()` undid
+  nothing; `BRANCH CREATE` under `autocommit = 0` was never committed.
 
 In the go-mysql library (vendored, patches in
 [third_party/go-mysql/BRANCHMYSQL_PATCHES.md](../third_party/go-mysql/BRANCHMYSQL_PATCHES.md)):
