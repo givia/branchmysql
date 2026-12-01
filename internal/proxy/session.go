@@ -1239,39 +1239,68 @@ func (s *Session) execRelaxedGroupBy(sql string, binary bool) (*mysql.Result, er
 // prepared against temporary tables with the logical definitions (same
 // columns, logical primary and unique keys) that shadow the branched tables.
 func (s *Session) groupByErrorIsReal(orig string, tables []*catalog.Table) bool {
+	x := s.ctx()
+	st, err := x.ParseOne(orig)
+	if err != nil {
+		return false
+	}
+	// Every occurrence of a branched table gets a temporary table of its
+	// own (a temporary table can't be opened twice in one query).
 	var made []string
 	defer func() {
 		for _, n := range made {
 			_, _ = s.be.Execute("DROP TEMPORARY TABLE IF EXISTS " + n)
 		}
 	}()
-	seen := map[string]bool{}
-	for _, t := range tables {
-		if seen[t.Name] {
+	var srcs []*ast.TableSource
+	st.Accept(&tableSourceCollector{out: &srcs})
+	for _, ts := range srcs {
+		tn := ts.Source.(*ast.TableName)
+		t := x.ManagedTable(tn)
+		if t == nil {
 			continue
 		}
-		seen[t.Name] = true
-		name := catalog.QuoteIdent(s.p.cat.DB) + "." + catalog.QuoteIdent(t.Name)
 		keep, err := s.logicalBody(t)
 		if err != nil {
 			s.logf("group by check: %v", err)
 			return false
 		}
-		ddl := "CREATE TEMPORARY TABLE " + name + " (\n" + strings.Join(keep, "\n")
-		if _, err := s.be.Execute(ddl); err != nil {
+		tmp := fmt.Sprintf("_bm_gb%d", len(made))
+		name := catalog.QuoteIdent(s.p.cat.DB) + "." + catalog.QuoteIdent(tmp)
+		if _, err := s.be.Execute("CREATE TEMPORARY TABLE " + name + " (\n" + strings.Join(keep, "\n")); err != nil {
 			s.logf("group by check: %v", err)
 			return false
 		}
 		made = append(made, name)
+		if ts.AsName.O == "" {
+			ts.AsName = tn.Name
+		}
+		ts.Source = &ast.TableName{Schema: ast.NewCIStr(s.p.cat.DB), Name: ast.NewCIStr(tmp)}
 	}
-	st, err := s.be.Prepare(orig)
+	sql, err := x.Restore(st)
+	if err != nil {
+		return false
+	}
+	ps, err := s.be.Prepare(sql)
 	s.logf("group by check: %v", err)
 	if err != nil {
 		return isGroupByStrictness(err)
 	}
-	st.Close()
+	ps.Close()
 	return false
 }
+
+type tableSourceCollector struct{ out *[]*ast.TableSource }
+
+func (c *tableSourceCollector) Enter(n ast.Node) (ast.Node, bool) {
+	if ts, ok := n.(*ast.TableSource); ok {
+		if _, isName := ts.Source.(*ast.TableName); isName {
+			*c.out = append(*c.out, ts)
+		}
+	}
+	return n, false
+}
+func (c *tableSourceCollector) Leave(n ast.Node) (ast.Node, bool) { return n, true }
 
 // generic rewrites read positions and runs the statement.
 func (s *Session) generic(x *rewrite.Ctx, st ast.StmtNode, sql string, args []any, binary bool) (*mysql.Result, error) {

@@ -560,6 +560,9 @@ func TestUnsupportedIsExplicit(t *testing.T) {
 	expectErr(t, err, 1055)
 	_, err = a.ExecContext(ctx, "SELECT (SELECT COUNT(*) FROM orders o WHERE o.customer_id = c.id) FROM customer c GROUP BY c.city")
 	expectErr(t, err, 1055)
+	_, err = a.ExecContext(ctx, "SELECT a1.name, a2.name FROM customer a1 JOIN customer a2 ON a2.id = a1.id + 1 GROUP BY a1.name ORDER BY a1.id")
+	expectErr(t, err, 1055)
+	expect(t, rows(t, a, "SELECT a1.id, a1.name, COUNT(*) FROM customer a1 JOIN customer a2 ON a2.id = a1.id GROUP BY a1.id ORDER BY a1.id LIMIT 1"), "1|Alice|1")
 	expect(t, rows(t, a, "SELECT city, COUNT(*) FROM customer WHERE city IN ('Delft', 'Utrecht') GROUP BY city ORDER BY city"), "Delft|1", "Utrecht|1")
 
 	// Index hints reach the physical table (and are validated by MySQL); _rowid works.
