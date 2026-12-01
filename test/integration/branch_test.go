@@ -1494,6 +1494,13 @@ func TestLogicalViews(t *testing.T) {
 	expectErr(t, err, 1348)
 	_, err = a.ExecContext(ctx, "INSERT INTO renamed VALUES (78, 'x', 'Utrecht', 79)")
 	expectErr(t, err, 1471)
+	// INSERT into a join view whose columns all come from one table.
+	mustExec(t, a, "CREATE VIEW cust_orders AS SELECT o.id, o.customer_id, o.amount FROM orders o JOIN customer c ON c.id = o.customer_id")
+	mustExec(t, a, "INSERT INTO cust_orders (id, customer_id, amount) VALUES (500, 1, 9)")
+	if len(rows(t, a, "EXPLAIN INSERT INTO cust_orders VALUES (501, 1, 9)")) == 0 {
+		t.Fatal("no plan")
+	}
+	expect(t, rows(t, a, "SELECT amount FROM orders WHERE id = 500"), "9")
 	mustExec(t, a, "CREATE ALGORITHM=TEMPTABLE VIEW tmpv AS SELECT * FROM customer")
 	_, err = a.ExecContext(ctx, "UPDATE tmpv SET name = 'x'")
 	expectErr(t, err, 1288)

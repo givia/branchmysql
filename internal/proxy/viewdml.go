@@ -325,9 +325,18 @@ func (s *Session) prepareViewDML(x *rewrite.Ctx, st ast.StmtNode) error {
 	case *ast.InsertStmt:
 		if ts, tn := tableSourceOf(n.Table); tn != nil && x.LogicalView(tn) != nil {
 			name := tn.Name.O
-			_, maps, err := s.expandViewTargets(x, n.Table, "INSERT", nil)
-			if err != nil {
-				return err
+			var maps []*viewMap
+			if base, cols, ok := s.joinViewInsert(x, tn); ok {
+				// MySQL inserts into a join view when every column comes
+				// from one of its tables.
+				ts.Source = &ast.TableName{Name: base.Name, Schema: base.Schema}
+				maps = []*viewMap{{cols: cols, name: name}}
+			} else {
+				var err error
+				_, maps, err = s.expandViewTargets(x, n.Table, "INSERT", nil)
+				if err != nil {
+					return err
+				}
 			}
 			ts.AsName = ast.CIStr{} // INSERT targets take no alias
 			for _, m := range maps {
@@ -446,3 +455,71 @@ func (unqualifier) Enter(n ast.Node) (ast.Node, bool) {
 	return n, false
 }
 func (unqualifier) Leave(n ast.Node) (ast.Node, bool) { return n, true }
+
+// joinViewInsert: a logical view over a join (no aggregation etc.) whose
+// columns are all plain columns of one of its tables, as the target of an
+// INSERT.
+func (s *Session) joinViewInsert(x *rewrite.Ctx, tn *ast.TableName) (*ast.TableName, *viewCols, bool) {
+	lv := x.LogicalView(tn)
+	if lv == nil || lv.Temptable || lv.Check {
+		return nil, nil, false
+	}
+	st, err := x.ParseOne(lv.SQL)
+	if err != nil {
+		return nil, nil, false
+	}
+	sel, ok := st.(*ast.SelectStmt)
+	if !ok || sel.Distinct || sel.GroupBy != nil || sel.Having != nil || sel.Limit != nil || sel.With != nil ||
+		sel.From == nil || sel.Fields == nil {
+		return nil, nil, false
+	}
+	if j := sel.From.TableRefs; j == nil || j.Right == nil {
+		return nil, nil, false
+	}
+	var srcs []*source
+	collectSources(x, sel.From.TableRefs, &srcs)
+	var target *source
+	cols := &viewCols{expr: map[string]string{}, plain: map[string]string{}}
+	var names []string
+	for _, f := range sel.Fields.Fields {
+		c, ok := f.Expr.(*ast.ColumnNameExpr)
+		if f.WildCard != nil || !ok {
+			return nil, nil, false
+		}
+		var src *source
+		for _, cand := range srcs {
+			if c.Name.Table.L != "" && strings.EqualFold(cand.alias, c.Name.Table.O) {
+				src = cand
+			} else if c.Name.Table.L == "" && cand.t != nil && cand.t.HasColumn(c.Name.Name.O) {
+				if src != nil {
+					return nil, nil, false // ambiguous
+				}
+				src = cand
+			}
+		}
+		if src == nil || src.t == nil || (target != nil && src != target) {
+			return nil, nil, false
+		}
+		target = src
+		name := f.AsName.O
+		if name == "" {
+			name = c.Name.Name.O
+		}
+		names = append(names, name)
+		cols.expr[strings.ToLower(name)] = q(c.Name.Name.O)
+		cols.plain[strings.ToLower(name)] = c.Name.Name.O
+	}
+	if len(lv.Cols) > 0 {
+		if len(lv.Cols) != len(names) {
+			return nil, nil, false
+		}
+		renamed := &viewCols{expr: map[string]string{}, plain: map[string]string{}}
+		for i, n := range lv.Cols {
+			renamed.expr[strings.ToLower(n)] = cols.expr[strings.ToLower(names[i])]
+			renamed.plain[strings.ToLower(n)] = cols.plain[strings.ToLower(names[i])]
+		}
+		cols, names = renamed, lv.Cols
+	}
+	cols.order = names
+	return target.tn, cols, true
+}
