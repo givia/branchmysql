@@ -1360,6 +1360,15 @@ func (s *Session) generic(x *rewrite.Ctx, st ast.StmtNode, sql string, args []an
 	}
 	if err != nil && isGroupByStrictness(err) && strings.Contains(s.sqlMode, "ONLY_FULL_GROUP_BY") {
 		if plain && s.groupByErrorIsReal(sql, tables) {
+			// Columns of branched tables are named through derived tables
+			// ('c.name'); MySQL names base table columns 'db.c.name'.
+			var me *mysql.MyError
+			if errors.As(unwrapMyError(err), &me) {
+				for alias := range res.Aliases {
+					me.Message = strings.ReplaceAll(me.Message, "column '"+alias+".", "column '"+s.p.cat.DB+"."+alias+".")
+				}
+				err = me
+			}
 			return nil, err
 		}
 		r, err = s.execRelaxedGroupBy(out, binary)

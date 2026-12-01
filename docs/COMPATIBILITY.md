@@ -58,7 +58,52 @@ test, no Unix socket, no shared files between client and server
 files fail **directly** too; those failures are the environment, not the
 proxy.
 
-RESULTS_PLACEHOLDER
+Run on the build of this commit's parent (38 files, longest first, 16 parallel stacks):
+
+* **direct**: 22 pass; the others fail in our harness for environment reasons (no `mysql-test-run.pl`, see above).
+* **pass** (proxy, no branching): the outcome equals direct for 38 of 38 files.
+* **branch** (every table branched, session on a child branch): 8 pass; 9 diverge exactly like direct; 13 run to the end, where the differences were reviewed line by line: `EXPLAIN` output and status counters (the rewritten queries have other plans), `LIMIT` without `ORDER BY` choosing other rows, and the items noted in the table; 8 stop early, at refused or unimplemented features.
+
+| test file | lines | direct | pass | branch |
+|---|---|---|---|---|
+| join | 2156 | pass | pass | runs to the end: `EXPLAIN` (incl. JSON) and status counters differ; one lost warning of an `INSERT … SELECT` source (fixed after this run) |
+| join_nested | 1682 | pass | pass | runs to the end: `EXPLAIN` only |
+| join_outer | 2787 | pass | pass | runs to the end: `EXPLAIN` only |
+| derived | 3483 | FAIL | FAIL | stops where direct stops (a view definer account the harness doesn't create) |
+| with_recursive | 7 | pass | pass | runs to the end: an error names row 2 instead of row 1; status counters |
+| with_non_recursive | 7 | FAIL | FAIL | runs to the end: `SHOW CREATE VIEW` shows `DEFINER=root@%` (the proxy's backend account) where direct shows `root@localhost` |
+| window_functions | 4450 | FAIL | FAIL | runs to the end: `SHOW CREATE VIEW` definer as above; `EXPLAIN` |
+| window_functions_bugs | 1325 | pass | pass | **passes** |
+| group_by | 3686 | FAIL | FAIL | stops at line 2990: `CREATE FUNCTION` (stored programs: parser gap, refused when they name branched tables) |
+| distinct | 990 | FAIL | FAIL | same divergence as direct |
+| having | 1022 | pass | pass | runs to the end: `EXPLAIN` only |
+| union | 2859 | FAIL | FAIL | same divergence as direct |
+| insert | 1077 | FAIL | FAIL | stops at line 539: `INSERT` through a join view (MySQL allows inserting into one table of a join view; not implemented) |
+| insert_select | 351 | pass | pass | runs to the end: status counters only |
+| insert_update | 987 | pass | pass | stops at line 639: a row alias with ON DUPLICATE KEY UPDATE (supported after this run) |
+| update | 780 | pass | pass | stops at line 405: multi-table UPDATE changing a primary key and assigning another table (refused) |
+| delete | 1026 | pass | pass | stops at line 642: a table without a primary key that a foreign key links to a branched one (refused: branched tables need a primary key) |
+| multi_update | 842 | skip | skip | same divergence as direct |
+| null | 324 | pass | pass | runs to the end: `EXPLAIN` only |
+| func_group | 1540 | pass | pass | runs to the end: `EXPLAIN`; column names of SQL `EXECUTE` (fixed after this run) |
+| case | 396 | pass | pass | **passes** |
+| subquery_all | 11 | FAIL | FAIL | same divergence as direct |
+| limit | 448 | pass | pass | **passes** |
+| count_distinct | 269 | pass | pass | **passes** |
+| type_decimal | 617 | pass | pass | **passes** |
+| type_datetime | 882 | FAIL | FAIL | same divergence as direct |
+| select_found | 239 | pass | pass | runs to the end: `EXPLAIN`; `LIMIT` without `ORDER BY` returns a different (equally valid) subset |
+| key | 747 | pass | pass | stops at line 314: primary key change on a branched table (refused) |
+| func_str | 2677 | FAIL | FAIL | same divergence as direct |
+| func_math | 1271 | FAIL | FAIL | same divergence as direct |
+| type_varchar | 180 | pass | pass | **passes** |
+| type_enum | 392 | pass | pass | **passes** |
+| type_set | 134 | pass | pass | **passes** |
+| select_all | 4000 | FAIL | FAIL | runs to the end: `EXPLAIN`; `LIMIT` without `ORDER BY`; the 1176 message named the internal alias (fixed after this run) |
+| order_by_all | 3000 | pass | pass | runs to the end: `EXPLAIN`; a stored procedure reads physical rows (stored programs aren't branch-aware) |
+| view | 6439 | FAIL | FAIL | stops at line 291: multi-table UPDATE through a view with computed columns (not implemented) |
+| temp_table | 451 | FAIL | FAIL | same divergence as direct |
+| auto_increment | 404 | FAIL | FAIL | same divergence as direct |
 
 ## Bugs these suites found (all fixed)
 

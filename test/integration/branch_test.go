@@ -558,6 +558,9 @@ func TestUnsupportedIsExplicit(t *testing.T) {
 	// ...and so is one on branched tables (checked against the logical schema).
 	_, err = a.ExecContext(ctx, "SELECT c.name, COUNT(*) FROM customer c GROUP BY c.city")
 	expectErr(t, err, 1055)
+	if !strings.Contains(err.Error(), "column 'bm_unsup.c.name'") {
+		t.Fatalf("1055 message differs from MySQL's: %v", err)
+	}
 	_, err = a.ExecContext(ctx, "SELECT (SELECT COUNT(*) FROM orders o WHERE o.customer_id = c.id) FROM customer c GROUP BY c.city")
 	expectErr(t, err, 1055)
 	_, err = a.ExecContext(ctx, "SELECT a1.name, a2.name FROM customer a1 JOIN customer a2 ON a2.id = a1.id + 1 GROUP BY a1.name ORDER BY a1.id")
