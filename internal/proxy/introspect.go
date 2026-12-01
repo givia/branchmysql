@@ -306,20 +306,37 @@ func (s *Session) infoSchema(table string) string {
 	case "columns":
 		return fmt.Sprintf("SELECT * FROM information_schema.COLUMNS WHERE NOT (TABLE_SCHEMA = %s AND TABLE_NAME IN (%s) AND COLUMN_NAME IN (%s))", db, in, meta)
 	case "statistics":
-		var keep []string
+		// Keep the application's index columns only, renumber them (the
+		// physical indexes start with branch_id) and report logical UNIQUE
+		// keys as unique.
+		var keep, seq, uniq []string
 		for _, n := range names {
 			t := s.p.cat.Table(n)
-			for _, p := range t.PK {
-				keep = append(keep, fmt.Sprintf("(%s, 'PRIMARY', %s)", lit(n), lit(p)))
+			add := func(ix, col string, i int) {
+				keep = append(keep, fmt.Sprintf("(%s, %s, %s)", lit(n), lit(ix), lit(col)))
+				seq = append(seq, fmt.Sprintf("WHEN TABLE_NAME = %s AND INDEX_NAME = %s AND COLUMN_NAME = %s THEN %d", lit(n), lit(ix), lit(col), i+1))
+			}
+			for i, p := range t.PK {
+				add("PRIMARY", p, i)
 			}
 			for ix, d := range t.IndexDefs {
-				for _, p := range d {
-					keep = append(keep, fmt.Sprintf("(%s, %s, %s)", lit(n), lit(ix), lit(strings.SplitN(p, "(", 2)[0])))
+				for i, p := range d {
+					add(ix, strings.SplitN(p, "(", 2)[0], i)
 				}
 			}
+			for _, u := range t.Uniques {
+				uniq = append(uniq, fmt.Sprintf("(%s, %s)", lit(n), lit(u.Name)))
+			}
 		}
-		return fmt.Sprintf("SELECT * FROM information_schema.STATISTICS WHERE NOT (TABLE_SCHEMA = %s AND TABLE_NAME IN (%s)) OR (TABLE_NAME, INDEX_NAME, COLUMN_NAME) IN (%s)",
-			db, in, strings.Join(keep, ", "))
+		nonUnique := "NON_UNIQUE"
+		if len(uniq) > 0 {
+			nonUnique = fmt.Sprintf("IF(TABLE_SCHEMA = %s AND (TABLE_NAME, INDEX_NAME) IN (%s), 0, NON_UNIQUE)", db, strings.Join(uniq, ", "))
+		}
+		return fmt.Sprintf("SELECT TABLE_CATALOG, TABLE_SCHEMA, TABLE_NAME, %s AS NON_UNIQUE, INDEX_SCHEMA, INDEX_NAME, "+
+			"IF(TABLE_SCHEMA = %s, CASE %s ELSE SEQ_IN_INDEX END, SEQ_IN_INDEX) AS SEQ_IN_INDEX, COLUMN_NAME, `COLLATION`, CARDINALITY, SUB_PART, PACKED, "+
+			"NULLABLE, INDEX_TYPE, `COMMENT`, INDEX_COMMENT, IS_VISIBLE, EXPRESSION FROM information_schema.STATISTICS "+
+			"WHERE NOT (TABLE_SCHEMA = %s AND TABLE_NAME IN (%s)) OR (TABLE_NAME, INDEX_NAME, COLUMN_NAME) IN (%s)",
+			nonUnique, db, strings.Join(seq, " "), db, in, strings.Join(keep, ", "))
 	case "key_column_usage":
 		var extra []string
 		for _, n := range names {

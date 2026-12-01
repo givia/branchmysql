@@ -1147,8 +1147,8 @@ func TestIntrospection(t *testing.T) {
 
 	expect(t, rows(t, a, "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'customer' ORDER BY ORDINAL_POSITION"),
 		"id", "name", "email", "city")
-	expect(t, rows(t, a, "SELECT INDEX_NAME, COLUMN_NAME, NON_UNIQUE FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'customer' ORDER BY INDEX_NAME, SEQ_IN_INDEX"),
-		"by_city|city|1", "by_city|name|1", "email_uq|email|1", "PRIMARY|id|0")
+	expect(t, rows(t, a, "SELECT INDEX_NAME, COLUMN_NAME, SEQ_IN_INDEX, NON_UNIQUE FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'customer' ORDER BY INDEX_NAME, SEQ_IN_INDEX"),
+		"by_city|city|1|1", "by_city|name|2|1", "email_uq|email|1|0", "PRIMARY|id|1|0")
 	expect(t, rows(t, a, "SELECT CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('customer', 'orders') ORDER BY TABLE_NAME, CONSTRAINT_NAME"),
 		"email_uq|email|NULL", "PRIMARY|id|NULL", "fk_cust|customer_id|customer", "PRIMARY|id|NULL")
 	expect(t, rows(t, a, "SELECT CONSTRAINT_NAME, CONSTRAINT_TYPE FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('customer', 'orders') ORDER BY TABLE_NAME, CONSTRAINT_NAME"),
