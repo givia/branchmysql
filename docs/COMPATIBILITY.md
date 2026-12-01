@@ -22,8 +22,8 @@ match) and compares the results of all 22 queries exactly, for every read
 plan. Settings: `BM_TPCH_SF` (scale), `BM_TPCH_SEED`, `BM_TPCH_STEPS`,
 `BM_TPCH_STRATEGIES`.
 
-Last full run: scale 0.01, seeds 1–3, 660 query results compared,
-0 mismatches. A deliberately planted visibility bug failed 20 comparisons, so
+Last full run (with `superseded_at`): scale 0.01, seeds 1–3, 330 query
+results compared, 0 mismatches (an earlier build: 660 results, 0 mismatches). A deliberately planted visibility bug failed 20 comparisons, so
 the test does catch wrong rows. Every commit also runs it at scale 0.002.
 
 ## go-sql-driver/mysql test suite
@@ -85,7 +85,7 @@ Run on the build of this commit's parent (38 files, longest first, 16 parallel s
 | delete | 1026 | pass | pass | stops at line 642: a table without a primary key that a foreign key links to a branched one (refused: branched tables need a primary key) |
 | multi_update | 842 | skip | skip | same divergence as direct |
 | null | 324 | pass | pass | runs to the end: `EXPLAIN` only |
-| func_group | 1540 | pass | pass | runs to the end: `EXPLAIN`; column names of SQL `EXECUTE` (fixed after this run) |
+| func_group | 1540 | pass | pass | runs to the end: `EXPLAIN`; column names of SQL `EXECUTE` and the schema in a 1055 message (both fixed after this run) |
 | case | 396 | pass | pass | **passes** |
 | subquery_all | 11 | FAIL | FAIL | same divergence as direct |
 | limit | 448 | pass | pass | **passes** |
@@ -146,5 +146,6 @@ MYSQL_TEST_USER=app MYSQL_TEST_PASS=app MYSQL_TEST_ADDR=127.0.0.1:3307 MYSQL_TES
 docker compose build proxy && MTR_JOBS=16 test/mtr/run.sh && test/mtr/triage.py
 ```
 
+The TPC-H test uses fixed database names: run one instance at a time.
 `test/mtr/run.sh` needs the image `bm-mtr:8.4` (`docker build -t bm-mtr:8.4
 test/mtr`: `mysql:8.4` plus the `mysql-community-test` RPM).
