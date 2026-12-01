@@ -41,3 +41,7 @@ nothing BranchMySQL builds depends on them.
 8. `server/command.go` (`PendingMultiHandler`): COM_STMT_EXECUTE can be
    answered with several results (prepared `CALL` of a procedure returning
    result sets).
+9. `server/conn.go`: the initial handshake reports `SERVER_STATUS_AUTOCOMMIT`
+   like MySQL. Without it PyMySQL believed autocommit was off, skipped
+   `SET autocommit = 0`, and its `rollback()` undid nothing (found by the
+   Python driver smoke test).

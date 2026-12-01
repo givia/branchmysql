@@ -63,8 +63,19 @@ func (s *Session) admin(sql string) (*mysql.Result, error) {
 			}
 			parent = p
 		}
+		// Commit first too: under autocommit = 0 an open backend snapshot
+		// would make the fork read a stale head revision.
+		if _, err := s.be.Execute("COMMIT"); err != nil {
+			return nil, err
+		}
 		b, err := s.p.cat.CreateBranch(s.be, name, parent)
 		if err != nil {
+			return nil, err
+		}
+		// Like DDL, BRANCH CREATE commits: with autocommit = 0 the backend
+		// would otherwise keep the new branch row uncommitted (and roll it
+		// back on disconnect) while the proxy already knows the branch.
+		if _, err := s.be.Execute("COMMIT"); err != nil {
 			return nil, err
 		}
 		return s.simple([]string{"branch", "id", "parent", "fork_revision"}, [][]any{{b.Name, b.ID, parent.Name, b.ForkRev}})

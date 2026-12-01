@@ -2121,3 +2121,16 @@ func TestSupersededMarking(t *testing.T) {
 	mustExec(t, b, "BRANCH STRATEGY latest POINT OFF")
 	expect(t, rows(t, b, "SELECT city FROM customer WHERE id = 1 OR city = 'Z'"), "Z")
 }
+
+func TestAdminUnderAutocommitOff(t *testing.T) {
+	e := newEnv(t, "bm_ac0", defaultOpts(), shopSchema, "customer", "orders")
+	c := e.conn(t, "")
+	mustExec(t, c, "SET autocommit = 0")
+	mustExec(t, c, "BRANCH CREATE K")
+	c.Close()
+	// The branch survives the session (it was committed) and is usable.
+	k := e.conn(t, "K")
+	expect(t, rows(t, k, "SELECT COUNT(*) FROM customer"), "5")
+	mustExec(t, k, "UPDATE customer SET city = 'K' WHERE id = 1")
+	expect(t, rows(t, e.backend, "SELECT COUNT(*) FROM _bm_branches WHERE name = 'K'"), "1")
+}

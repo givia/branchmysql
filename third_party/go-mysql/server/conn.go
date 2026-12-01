@@ -84,6 +84,9 @@ func (s *Server) NewCustomizedConn(conn net.Conn, authHandler AuthenticationHand
 		connectionID: atomic.AddUint32(&baseConnID, 1),
 		stmts:        make(map[uint32]*Stmt),
 		salt:         mysql.RandomBuf(20),
+		// BranchMySQL patch: MySQL's initial handshake reports autocommit
+		// on; drivers (e.g. PyMySQL) read it from there.
+		status: mysql.SERVER_STATUS_AUTOCOMMIT,
 	}
 	c.closed.Store(false)
 
