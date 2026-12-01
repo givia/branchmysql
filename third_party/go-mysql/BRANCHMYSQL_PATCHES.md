@@ -45,3 +45,5 @@ nothing BranchMySQL builds depends on them.
    like MySQL. Without it PyMySQL believed autocommit was off, skipped
    `SET autocommit = 0`, and its `rollback()` undid nothing (found by the
    Python driver smoke test).
+10. `client/branchmysql.go` (`ResetConnection`): COM_RESET_CONNECTION from
+    the client side, so a client's reset reaches the backend session.

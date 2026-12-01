@@ -163,17 +163,8 @@ func (s *Session) init(c *server.Conn) error {
 		s.sessIso, _ = r.GetString(0, 0)
 	}
 
-	// The connection collation the client asked for in its handshake.
-	if coll, err := charset.GetCollationByID(int(c.Charset())); err == nil {
-		if _, err := be.Execute(fmt.Sprintf("SET NAMES %s COLLATE %s", coll.CharsetName, coll.Name)); err != nil {
-			return err
-		}
-	}
-	// Interactive clients get interactive_timeout as wait_timeout, as in MySQL.
-	if c.HasCapability(mysql.CLIENT_INTERACTIVE) {
-		if _, err := be.Execute("SET SESSION wait_timeout = @@GLOBAL.interactive_timeout"); err != nil {
-			return err
-		}
+	if err := s.sessionDefaults(); err != nil {
+		return err
 	}
 	r, err := be.Execute("SELECT CONNECTION_ID()")
 	if err != nil {
@@ -191,6 +182,24 @@ func (s *Session) init(c *server.Conn) error {
 		return err
 	}
 	s.updateStatus()
+	return nil
+}
+
+// sessionDefaults applies what MySQL derives from the client's handshake to
+// the backend session (at connect and after COM_RESET_CONNECTION).
+func (s *Session) sessionDefaults() error {
+	// The connection collation the client asked for in its handshake.
+	if coll, err := charset.GetCollationByID(int(s.conn.Charset())); err == nil {
+		if _, err := s.be.Execute(fmt.Sprintf("SET NAMES %s COLLATE %s", coll.CharsetName, coll.Name)); err != nil {
+			return err
+		}
+	}
+	// Interactive clients get interactive_timeout as wait_timeout, as in MySQL.
+	if s.conn.HasCapability(mysql.CLIENT_INTERACTIVE) {
+		if _, err := s.be.Execute("SET SESSION wait_timeout = @@GLOBAL.interactive_timeout"); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -601,11 +610,29 @@ func (s *Session) HandleOtherCommand(cmd byte, data []byte) error {
 		}
 		return nil
 	case mysql.COM_RESET_CONNECTION:
+		// MySQL rolls back and resets the session: temporary tables, user
+		// variables, session variables, prepared statements, table locks.
 		if s.inTx {
 			if _, err := s.rollbackTx(); err != nil {
 				return err
 			}
 		}
+		if err := s.be.ResetConnection(); err != nil {
+			return err
+		}
+		if err := s.sessionDefaults(); err != nil {
+			return err
+		}
+		s.tempTables, s.tableLocks, s.sqlPrep = nil, nil, nil
+		s.autocommit = true
+		s.nextIso = ""
+		if r, err := s.be.Execute("SELECT @@SESSION.transaction_isolation"); err == nil {
+			s.sessIso, _ = r.GetString(0, 0)
+		}
+		if err := s.refreshSQLMode(); err != nil {
+			return err
+		}
+		s.updateStatus()
 		return nil
 	}
 	return mysql.NewError(mysql.ER_UNKNOWN_COM_ERROR, fmt.Sprintf("BranchMySQL: command %d not supported", cmd))

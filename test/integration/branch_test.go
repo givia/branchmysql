@@ -2222,3 +2222,32 @@ func TestTemporaryTablesShadow(t *testing.T) {
 	mustExec(t, a, "DROP TEMPORARY TABLE snap")
 	expect(t, rows(t, integ, "SELECT city FROM customer WHERE id = 1"), "Amsterdam")
 }
+
+func TestResetConnection(t *testing.T) {
+	e := newEnv(t, "bm_reset", defaultOpts(), shopSchema, "customer", "orders")
+	c, err := gmclient.Connect(e.addr, "app", "secret", e.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	for _, q := range []string{"SET @x = 1", "CREATE TEMPORARY TABLE customer (id INT)", "SET autocommit = 0", "UPDATE orders SET amount = 0"} {
+		if _, err := c.Execute(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	if err := c.ResetConnection(); err != nil {
+		t.Fatal(err)
+	}
+	r, err := c.Execute("SELECT @x IS NULL, @@autocommit, (SELECT COUNT(*) FROM customer), (SELECT SUM(amount) FROM orders)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for i := 0; i < 4; i++ {
+		v, _ := r.GetString(0, i)
+		got = append(got, v)
+	}
+	if strings.Join(got, "|") != "1|1|5|240" {
+		t.Fatalf("after COM_RESET_CONNECTION: %v", got)
+	}
+}

@@ -24,3 +24,13 @@ func (c *Conn) SetMultiStatements(on bool) error {
 	}
 	return nil
 }
+
+// ResetConnection (BranchMySQL patch) sends COM_RESET_CONNECTION: the server
+// rolls back, drops temporary tables and resets session variables.
+func (c *Conn) ResetConnection() error {
+	if err := c.writeCommand(mysql.COM_RESET_CONNECTION); err != nil {
+		return err
+	}
+	_, err := c.readOK()
+	return err
+}
