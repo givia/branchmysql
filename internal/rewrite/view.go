@@ -53,6 +53,8 @@ type View struct {
 	Point []string
 	// RowID adds the primary key again as _rowid.
 	RowID bool
+	// HiddenKey exposes the invisible row id of a table without a primary key.
+	HiddenKey bool
 }
 
 func q(s string) string { return catalog.QuoteIdent(s) }
@@ -62,7 +64,9 @@ func (v *View) cols(alias string) []string {
 	for _, c := range v.Table.Columns {
 		out = append(out, alias+"."+q(c))
 	}
-	if v.RowID {
+	if v.HiddenKey {
+		out = append(out, alias+"."+q(catalog.HiddenPK))
+	} else if v.RowID {
 		out = append(out, alias+"."+q(v.Table.PK[0])+" AS `_rowid`")
 	}
 	return out

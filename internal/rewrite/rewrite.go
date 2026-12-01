@@ -132,7 +132,8 @@ func (x *Ctx) Rewrite(n ast.Node, skip ...*ast.TableSource) (*Result, error) {
 	for _, s := range skip {
 		v.skip[s] = true
 	}
-	n.Accept(&rowidFinder{found: &v.rowid})
+	n.Accept(&rowidFinder{found: &v.rowid, name: "_rowid"})
+	n.Accept(&rowidFinder{found: &v.hiddenKey, name: catalog.HiddenPK})
 	n.Accept(v)
 	if v.err != nil {
 		return nil, v.err
@@ -149,12 +150,18 @@ type visitor struct {
 	res    *Result
 	err    error
 	rowid  bool // the statement uses _rowid
+	// hiddenKey: the statement (the proxy's own) uses the invisible row id
+	// of tables without a primary key.
+	hiddenKey bool
 }
 
-type rowidFinder struct{ found *bool }
+type rowidFinder struct {
+	found *bool
+	name  string
+}
 
 func (f *rowidFinder) Enter(n ast.Node) (ast.Node, bool) {
-	if c, ok := n.(*ast.ColumnName); ok && c.Name.L == "_rowid" {
+	if c, ok := n.(*ast.ColumnName); ok && c.Name.L == f.name {
 		*f.found = true
 	}
 	return n, *f.found
@@ -276,6 +283,7 @@ func (v *visitor) Enter(n ast.Node) (ast.Node, bool) {
 		view := &View{Table: t, Chain: v.x.Chain, Meta: meta}
 		// MySQL's _rowid names a single-column integer primary key.
 		view.RowID = v.rowid && len(t.PK) == 1 && len(t.PKKind) == 1 && t.PKKind[0] != catalog.KeyString
+		view.HiddenKey = v.hiddenKey && t.HiddenKey()
 		if v.x.Opts.PointLookups {
 			view.Point = v.pointKey(t, alias.L)
 		}

@@ -151,6 +151,9 @@ func (s *Session) showIndex(sql string, t *catalog.Table) (*mysql.Result, error)
 func logicalPosition(t *catalog.Table, ix, c string) int {
 	var cols []string
 	if ix == "PRIMARY" {
+		if t.HiddenKey() {
+			return 0
+		}
 		cols = t.PK
 	} else if strings.HasPrefix(strings.ToLower(ix), catalog.ReservedPrefix) {
 		return 0
@@ -211,6 +214,9 @@ func (s *Session) showCreateTable(sql string, t *catalog.Table) (*mysql.Result, 
 			continue
 		}
 		if strings.HasPrefix(l, "  PRIMARY KEY") {
+			if t.HiddenKey() {
+				continue // no primary key in the application's schema
+			}
 			var parts []string
 			for _, p := range t.PK {
 				parts = append(parts, catalog.QuoteIdent(p))
@@ -300,7 +306,7 @@ func (s *Session) infoSchema(table string) string {
 		quoted = append(quoted, catalog.QuoteString(n, s.noBackslash))
 	}
 	in := strings.Join(quoted, ", ")
-	meta := fmt.Sprintf("'%s', '%s', '%s', '%s'", catalog.ColBranch, catalog.ColRevision, catalog.ColDeleted, catalog.ColSuperseded)
+	meta := fmt.Sprintf("'%s', '%s', '%s', '%s', '%s'", catalog.ColBranch, catalog.ColRevision, catalog.ColDeleted, catalog.ColSuperseded, catalog.HiddenPK)
 	lit := func(v string) string { return catalog.QuoteString(v, s.noBackslash) }
 	switch table {
 	case "columns":
@@ -317,7 +323,9 @@ func (s *Session) infoSchema(table string) string {
 				seq = append(seq, fmt.Sprintf("WHEN TABLE_NAME = %s AND INDEX_NAME = %s AND COLUMN_NAME = %s THEN %d", lit(n), lit(ix), lit(col), i+1))
 			}
 			for i, p := range t.PK {
-				add("PRIMARY", p, i)
+				if !t.HiddenKey() {
+					add("PRIMARY", p, i)
+				}
 			}
 			for ix, d := range t.IndexDefs {
 				for i, p := range d {
@@ -369,10 +377,23 @@ func (s *Session) infoSchema(table string) string {
 				extra = append(extra, fmt.Sprintf("SELECT 'def', %s, %s, %s, %s, 'FOREIGN KEY', 'YES'", db, lit(f.Name), db, lit(n)))
 			}
 		}
-		if len(extra) == 0 {
+		var hidden []string
+		for _, n := range names {
+			if s.p.cat.Table(n).HiddenKey() {
+				hidden = append(hidden, lit(n))
+			}
+		}
+		if len(extra) == 0 && len(hidden) == 0 {
 			return ""
 		}
-		return "SELECT * FROM information_schema.TABLE_CONSTRAINTS UNION ALL " + strings.Join(extra, " UNION ALL ")
+		q := "SELECT * FROM information_schema.TABLE_CONSTRAINTS"
+		if len(hidden) > 0 {
+			q += fmt.Sprintf(" WHERE NOT (TABLE_SCHEMA = %s AND TABLE_NAME IN (%s) AND CONSTRAINT_TYPE = 'PRIMARY KEY')", db, strings.Join(hidden, ", "))
+		}
+		if len(extra) > 0 {
+			q += " UNION ALL " + strings.Join(extra, " UNION ALL ")
+		}
+		return q
 	case "referential_constraints":
 		var extra []string
 		for _, n := range names {

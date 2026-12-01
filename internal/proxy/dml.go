@@ -245,12 +245,16 @@ func (s *Session) candidates(x *rewrite.Ctx, t *catalog.Table, alias, where, ord
 // natively to those rows, which preserves MySQL's own UPDATE semantics
 // (left-to-right assignment, matched/changed counts, type conversion, errors).
 func (s *Session) copyUp(x *rewrite.Ctx, t *catalog.Table, alias string, keys []key, whereAnd string) error {
+	cols := t.Columns
+	if t.HiddenKey() {
+		cols = append([]string{catalog.HiddenPK}, cols...)
+	}
 	var src []string
-	for _, c := range t.Columns {
+	for _, c := range cols {
 		src = append(src, q(alias)+"."+q(c))
 	}
 	var dst []string
-	for _, c := range t.Columns {
+	for _, c := range cols {
 		dst = append(dst, q(c))
 	}
 	sql := fmt.Sprintf("INSERT INTO %s (%s, %s, %s, %s) SELECT %s, %d, %d, 0 FROM %s AS %s WHERE %s AND NOT (%s.`_bm_branch` = %d AND %s.`_bm_rev` = %d)%s",

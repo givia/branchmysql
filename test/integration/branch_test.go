@@ -2134,3 +2134,36 @@ func TestAdminUnderAutocommitOff(t *testing.T) {
 	mustExec(t, k, "UPDATE customer SET city = 'K' WHERE id = 1")
 	expect(t, rows(t, e.backend, "SELECT COUNT(*) FROM _bm_branches WHERE name = 'K'"), "1")
 }
+
+func TestTablesWithoutPrimaryKey(t *testing.T) {
+	e := newEnv(t, "bm_nopk", defaultOpts(), []string{
+		`CREATE TABLE log (msg VARCHAR(50), n INT, KEY by_n (n))`,
+		`INSERT INTO log VALUES ('a', 1), ('a', 1), ('b', 2)`,
+	}, "log")
+	ctx := context.Background()
+	integ := e.conn(t, "")
+	mustExec(t, integ, "BRANCH CREATE A")
+	a := e.conn(t, "A")
+	// The invisible row id stays invisible.
+	expect(t, columns(t, a, "SELECT * FROM log"), "msg", "n")
+	expect(t, rows(t, a, "SELECT msg, n FROM log ORDER BY msg"), "a|1", "a|1", "b|2")
+	// Duplicate rows are separate rows: a branch can change one of them.
+	r := mustExec(t, a, "UPDATE log SET n = 5 WHERE msg = 'a' LIMIT 1")
+	if n, _ := r.RowsAffected(); n != 1 {
+		t.Fatalf("UPDATE ... LIMIT 1 changed %d rows", n)
+	}
+	expect(t, rows(t, a, "SELECT n FROM log WHERE msg = 'a' ORDER BY n"), "1", "5")
+	mustExec(t, a, "INSERT INTO log VALUES ('c', 3)")
+	mustExec(t, a, "DELETE FROM log WHERE msg = 'b'")
+	expect(t, rows(t, a, "SELECT msg FROM log ORDER BY msg, n"), "a", "a", "c")
+	expect(t, rows(t, integ, "SELECT msg, n FROM log ORDER BY msg, n"), "a|1", "a|1", "b|2")
+	// Introspection shows the application's table: no primary key.
+	ddl := rows(t, a, "SHOW CREATE TABLE log")[0]
+	if strings.Contains(ddl, "PRIMARY") || strings.Contains(ddl, "_bm_") {
+		t.Fatalf("SHOW CREATE TABLE leaks the row id: %s", ddl)
+	}
+	expect(t, rows(t, a, "SELECT COUNT(*) FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'log'"), "0")
+	// Like MySQL's invisible columns, the row id can be named explicitly.
+	expect(t, rows(t, a, "SELECT COUNT(DISTINCT _bm_rowid) FROM log"), "3")
+	_ = ctx
+}

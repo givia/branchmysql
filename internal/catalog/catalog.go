@@ -23,6 +23,8 @@ const (
 	// in the same branch (0: none yet). Set at publication; reads use it to
 	// skip versions that can't be visible without probing for newer ones.
 	ColSuperseded = "superseded_at"
+	// HiddenPK is the invisible row id added to tables without a primary key.
+	HiddenPK = "_bm_rowid"
 
 	// Internal names used by generated SQL; application columns must not use
 	// the _bm_ prefix.
@@ -78,6 +80,7 @@ type Table struct {
 	PKCollation []string
 	// HasSuperseded: the table has the superseded_at column.
 	HasSuperseded bool
+
 	// Uniques are the table's logical UNIQUE keys. Physically they are plain
 	// indexes (several versions of a row share the value); the proxy enforces
 	// uniqueness among the rows visible in each branch.
@@ -313,6 +316,9 @@ func (t *Table) PKIndex(c string) int {
 	}
 	return -1
 }
+
+// HiddenKey reports whether t's key is the invisible row id.
+func (t *Table) HiddenKey() bool { return len(t.PK) == 1 && t.PK[0] == HiddenPK }
 
 // HasColumn reports whether c is an application column of t.
 func (t *Table) HasColumn(c string) bool {
@@ -762,6 +768,9 @@ func describeManaged(conn *client.Conn, db, name string, pk []string, uniques []
 		return nil, err
 	}
 	t := &Table{Name: name, PK: pk}
+	if len(pk) == 1 && pk[0] == HiddenPK {
+		t.AutoInc = HiddenPK
+	}
 	types := map[string]colInfo{}
 	for _, c := range cols {
 		types[strings.ToLower(c.name)] = c
@@ -1063,8 +1072,18 @@ func (c *Catalog) ManageTable(conn *client.Conn, name string) error {
 			uniques = append(uniques, u)
 		}
 	}
-	if len(pk) == 0 {
-		return unsupported("branched tables without a PRIMARY KEY")
+	hidden := len(pk) == 0
+	if hidden {
+		// No primary key: like MySQL's generated invisible primary key, an
+		// invisible AUTO_INCREMENT row id becomes the logical key. SELECT *
+		// and INSERT without a column list don't see it.
+		if autoInc != "" {
+			return unsupported(fmt.Sprintf("a table without a PRIMARY KEY but with an AUTO_INCREMENT column ('%s')", autoInc))
+		}
+		pk = []string{HiddenPK}
+		autoInc = HiddenPK
+		colType[strings.ToLower(HiddenPK)] = colInfo{name: HiddenPK, dataType: "bigint", columnType: "bigint unsigned"}
+		alters = append(alters, fmt.Sprintf("ADD COLUMN %s BIGINT UNSIGNED NOT NULL AUTO_INCREMENT INVISIBLE", QuoteIdent(HiddenPK)))
 	}
 	for _, p := range pk {
 		ci := colType[strings.ToLower(p)]
@@ -1081,8 +1100,11 @@ func (c *Catalog) ManageTable(conn *client.Conn, name string) error {
 		fmt.Sprintf("ADD COLUMN %s BIGINT NOT NULL DEFAULT 1", QuoteIdent(ColBranch)),
 		fmt.Sprintf("ADD COLUMN %s BIGINT NOT NULL DEFAULT 0", QuoteIdent(ColRevision)),
 		fmt.Sprintf("ADD COLUMN %s BOOLEAN NOT NULL DEFAULT FALSE", QuoteIdent(ColDeleted)),
-		fmt.Sprintf("ADD COLUMN %s BIGINT NOT NULL DEFAULT 0", QuoteIdent(ColSuperseded)),
-		"DROP PRIMARY KEY",
+		fmt.Sprintf("ADD COLUMN %s BIGINT NOT NULL DEFAULT 0", QuoteIdent(ColSuperseded)))
+	if !hidden {
+		alters = append(alters, "DROP PRIMARY KEY")
+	}
+	alters = append(alters,
 		// revision DESC: the newest version of a key comes first in index
 		// order, which is what every visibility probe looks for.
 		fmt.Sprintf("ADD PRIMARY KEY (%s, %s, %s DESC)", QuoteIdent(ColBranch), strings.Join(pkq, ", "), QuoteIdent(ColRevision)),

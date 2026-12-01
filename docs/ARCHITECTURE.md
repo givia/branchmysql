@@ -40,6 +40,12 @@ KEY _bm_rev (branch_id, revision)           -- publication and per-branch histor
 [KEY _bm_autoinc (<auto_increment col>)]    -- InnoDB needs an index led by it
 ```
 
+A table without a primary key first gets an invisible
+`_bm_rowid BIGINT UNSIGNED AUTO_INCREMENT` column as its logical key (like
+MySQL's generated invisible primary keys): `SELECT *`, `INSERT` without a
+column list and introspection don't see it, and duplicate rows stay
+separate rows.
+
 `BRANCH MANAGE <table>` performs this conversion in place (one `ALTER TABLE`).
 Existing rows become revision 0 of the root branch. All branches share these
 physical tables; no per-branch tables exist.
