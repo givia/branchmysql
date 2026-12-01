@@ -1003,6 +1003,8 @@ func TestUpserts(t *testing.T) {
 	// Rows of one upsert colliding with each other apply one after another.
 	affected("INSERT INTO account (id, email, visits) VALUES (180, 'dup@x.com', 1), (181, 'dup@x.com', 1) ON DUPLICATE KEY UPDATE visits = visits + 10", 3)
 	expect(t, rows(t, a, "SELECT id, visits FROM account WHERE email = 'dup@x.com'"), "180|11")
+	_, errA := a.ExecContext(ctx, "INSERT INTO account (id, email, visits) SELECT id, email, visits FROM plain_copy ON DUPLICATE KEY UPDATE visits = visits + 1")
+	expectErr(t, errA, 1052)
 	// MySQL 8.0.19 row aliases.
 	mustExec(t, a, "INSERT INTO account (id, email, visits) VALUES (50, 'new@x.com', 4) AS new ON DUPLICATE KEY UPDATE visits = new.visits + 1")
 	expect(t, rows(t, a, "SELECT visits FROM account WHERE email = 'new@x.com'"), "5")
@@ -2250,4 +2252,19 @@ func TestResetConnection(t *testing.T) {
 	if strings.Join(got, "|") != "1|1|5|240" {
 		t.Fatalf("after COM_RESET_CONNECTION: %v", got)
 	}
+}
+
+func TestTemporaryTableRenames(t *testing.T) {
+	e := newEnv(t, "bm_tmpren", defaultOpts(), shopSchema, "customer", "orders")
+	a := e.conn(t, "")
+	mustExec(t, a, "CREATE TEMPORARY TABLE customer (x INT)")
+	mustExec(t, a, "ALTER TABLE customer RENAME tmp2")
+	expect(t, rows(t, a, "SELECT COUNT(*) FROM customer"), "5") // the branched table again
+	mustExec(t, a, "INSERT INTO tmp2 VALUES (1)")
+	mustExec(t, a, "DROP TABLE tmp2")
+	mustExec(t, a, "CREATE VIEW cv AS SELECT id FROM customer")
+	mustExec(t, a, "ALTER VIEW cv AS SELECT id, name FROM customer")
+	expect(t, columns(t, a, "SELECT * FROM cv"), "id", "name")
+	_, err := a.ExecContext(context.Background(), "ALTER VIEW nosuch AS SELECT id FROM customer")
+	expectErr(t, err, 1146)
 }

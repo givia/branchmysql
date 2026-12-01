@@ -739,6 +739,11 @@ func (s *Session) doInsert(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table) 
 		}
 	}
 	upsert := len(n.OnDuplicate) > 0
+	if upsert && n.Select != nil {
+		if err := s.ambiguousUpsert(x, n, t); err != nil {
+			return nil, err
+		}
+	}
 	if n.Select == nil {
 		var exprs []ast.Node
 		for _, row := range n.Lists {
@@ -1887,6 +1892,11 @@ func (s *Session) doDeleteMulti(x *rewrite.Ctx, n *ast.DeleteStmt) (*mysql.Resul
 		return nil, rewrite.Unsupported("a multi-table DELETE from branched and unbranched tables together")
 	}
 	for _, tg := range targets {
+		if err := s.safeUpdate(tg.t, n.Where, n.Limit); err != nil {
+			return nil, err
+		}
+	}
+	for _, tg := range targets {
 		if err := selfReference(tg.t, tg.alias, n.Where); err != nil {
 			return nil, err
 		}
@@ -2751,3 +2761,60 @@ func (s *Session) safeUpdate(t *catalog.Table, where ast.ExprNode, limit *ast.Li
 	}
 	return mysql.NewError(1175, "You are using safe update mode and you tried to update a table without a WHERE that uses a KEY column. ")
 }
+
+// ambiguousUpsert: in INSERT ... SELECT ... ON DUPLICATE KEY UPDATE, an
+// unqualified column that both the target and a table of the SELECT have is
+// ambiguous (1052), as in MySQL.
+func (s *Session) ambiguousUpsert(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table) error {
+	var unq []string
+	for _, a := range n.OnDuplicate {
+		a.Expr.Accept(&odkuUnqualified{t: t, out: &unq})
+	}
+	if len(unq) == 0 {
+		return nil
+	}
+	sel, ok := n.Select.(*ast.SelectStmt)
+	if !ok || sel.From == nil {
+		return nil
+	}
+	var srcs []*source
+	collectSources(x, sel.From.TableRefs, &srcs)
+	for _, src := range srcs {
+		var cols []string
+		if src.t != nil {
+			cols = src.t.Columns
+		} else if src.tn != nil {
+			name := q(src.tn.Name.O)
+			if src.tn.Schema.O != "" {
+				name = q(src.tn.Schema.O) + "." + name
+			}
+			cols, _ = s.columnNames("SELECT * FROM " + name)
+		}
+		for _, c := range cols {
+			for _, u := range unq {
+				if strings.EqualFold(c, u) {
+					return mysql.NewError(1052, fmt.Sprintf("Column '%s' in field list is ambiguous", u))
+				}
+			}
+		}
+	}
+	return nil
+}
+
+type odkuUnqualified struct {
+	t   *catalog.Table
+	out *[]string
+}
+
+func (v *odkuUnqualified) Enter(n ast.Node) (ast.Node, bool) {
+	switch c := n.(type) {
+	case *ast.SubqueryExpr, *ast.ValuesExpr:
+		return n, true
+	case *ast.ColumnName:
+		if c.Table.O == "" && v.t.HasColumn(c.Name.O) {
+			*v.out = append(*v.out, c.Name.O)
+		}
+	}
+	return n, false
+}
+func (v *odkuUnqualified) Leave(n ast.Node) (ast.Node, bool) { return n, true }

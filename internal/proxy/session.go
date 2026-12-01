@@ -730,6 +730,21 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 			stmts, err = st2, nil
 		}
 	}
+	if err != nil {
+		// ALTER VIEW (unknown to the TiDB parser) is CREATE OR REPLACE VIEW
+		// of an existing view.
+		if m := alterView.FindStringSubmatchIndex(sql); m != nil {
+			name := strings.Trim(sql[m[4]:m[5]], "`")
+			if r, xerr := s.be.Execute("SELECT COUNT(*) FROM information_schema.VIEWS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = " + catalog.QuoteString(name, s.noBackslash)); xerr == nil {
+				if n, _ := r.GetInt(0, 0); n == 0 {
+					return nil, mysql.NewError(mysql.ER_NO_SUCH_TABLE, fmt.Sprintf("Table '%s.%s' doesn't exist", s.db, name))
+				}
+			}
+			if st2, _, err2 := s.parser.Parse(alterView.ReplaceAllString(sql, "CREATE OR REPLACE ${opts}VIEW ${name}"), "", ""); err2 == nil {
+				stmts, err = st2, nil
+			}
+		}
+	}
 	if err != nil && s.mentionsManaged(sql) {
 		// INSERT ... AS alias [(cols)] ON DUPLICATE KEY UPDATE (MySQL 8.0.19
 		// row aliases), unknown to the TiDB parser: parse without the alias,
@@ -988,6 +1003,19 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 			return r, err
 		}
 	case *ast.AlterTableStmt:
+		if s.tempTables[s.tempKey(n.Table)] {
+			// The session's temporary table: native; follow renames.
+			r, err := s.passthrough(sql, args, binary)
+			if err == nil {
+				for _, sp := range n.Specs {
+					if sp.Tp == ast.AlterTableRenameTable && sp.NewTable != nil {
+						delete(s.tempTables, s.tempKey(n.Table))
+						s.tempTables[s.tempKey(sp.NewTable)] = true
+					}
+				}
+			}
+			return r, err
+		}
 		if t := x.ManagedTable(n.Table); t != nil {
 			return s.doAlter(x, n, t)
 		}
@@ -1000,6 +1028,20 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 			return s.doDropIndex(x, n, t)
 		}
 	case *ast.RenameTableStmt:
+		for _, tt := range n.TableToTables {
+			if s.tempTables[s.tempKey(tt.OldTable)] {
+				r, err := s.passthrough(sql, args, binary)
+				if err == nil {
+					for _, tt := range n.TableToTables {
+						if s.tempTables[s.tempKey(tt.OldTable)] {
+							delete(s.tempTables, s.tempKey(tt.OldTable))
+							s.tempTables[s.tempKey(tt.NewTable)] = true
+						}
+					}
+				}
+				return r, err
+			}
+		}
 		for _, tt := range n.TableToTables {
 			if x.ManagedTable(tt.OldTable) != nil {
 				return s.doRenameTables(x, n)
@@ -1172,6 +1214,9 @@ func (s *Session) autoManage(x *rewrite.Ctx, st ast.StmtNode, sql string, args [
 		if err != nil {
 			return nil, err, true
 		}
+		for _, tn := range n.Tables {
+			delete(s.tempTables, s.tempKey(tn)) // a temporary table goes first
+		}
 		return r, s.p.cat.Forget(s.be, managed), true
 	}
 	return nil, nil, false
@@ -1212,6 +1257,8 @@ func (s *Session) explainVariant(sql string, args []any, binary bool) (*mysql.Re
 	}
 	return r, true, err
 }
+
+var alterView = regexp.MustCompile("(?is)^\\s*ALTER\\s+(?P<opts>(?:ALGORITHM\\s*=\\s*\\w+\\s+|DEFINER\\s*=\\s*\\S+\\s+|SQL\\s+SECURITY\\s+\\w+\\s+)*)VIEW\\s+(?P<name>`[^`]+`|[A-Za-z0-9_$]+)")
 
 var plainCheckOption = regexp.MustCompile(`(?i)\bWITH\s+CHECK\s+OPTION\b`)
 
