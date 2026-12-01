@@ -59,7 +59,8 @@ branchmysql -listen :3307 -backend 127.0.0.1:3306 -backend-user root -backend-pa
 
 Every flag also has an environment variable (`BM_LISTEN`, `BM_BACKEND`, …; see
 `cmd/branchmysql/main.go`). The proxy creates its metadata tables
-(`_bm_branches`, `_bm_tables`, `_bm_locks`) in the `-db` database on start.
+(`_bm_branches`, `_bm_tables`, `_bm_locks`, `_bm_views`, `_bm_catalog`) in
+the `-db` database (or `-meta-db`) on start.
 
 Other useful flags: `-meta-db <schema>` keeps the `_bm_*` metadata tables out
 of the application schema, `-tls-cert/-tls-key` (or `-no-tls`) configure client
@@ -99,6 +100,9 @@ queries; historical reads; prepared statements with binary-protocol results;
 TLS; introspection (`SHOW CREATE TABLE`, `information_schema`) that shows the
 application's schema; LAST_INSERT_ID, affected rows, warnings and MySQL error
 codes; views over branched tables (read through each branch, updatable merge
-views); SQL `PREPARE`/`EXECUTE`. What isn't provided is **refused with error
-1235**, never silently approximated.
+views); SQL `PREPARE`/`EXECUTE`; `LOCK TABLES`; `LOAD DATA INFILE`; `CALL`
+with several result sets (procedure bodies run inside MySQL and are not
+branch-aware). Reads skip superseded versions using `superseded_at`, so long
+row histories stay cheap. What isn't provided is **refused with error 1235**,
+never silently approximated.
 See [docs/ARCHITECTURE.md §7–8](docs/ARCHITECTURE.md#7-compatibility-status).

@@ -699,6 +699,14 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 			stmts, err = st2, nil
 		}
 	}
+	if err != nil && s.mentionsManaged(sql) {
+		// INSERT ... AS alias [(cols)] ON DUPLICATE KEY UPDATE (MySQL 8.0.19
+		// row aliases), unknown to the TiDB parser: parse without the alias,
+		// then point alias.col at VALUES(col).
+		if st2, ok := s.parseRowAlias(sql); ok {
+			stmts, err = st2, nil
+		}
+	}
 	if err != nil {
 		// The parser does not know every MySQL construct. Statements it cannot
 		// parse are passed through only if they cannot touch branched tables.
@@ -1770,4 +1778,80 @@ func (s *Session) collectWarnings(r *mysql.Result) {
 		msg, _ := w.GetString(i, 2)
 		s.extraWarnings = append(s.extraWarnings, warning{lv, code, msg})
 	}
+}
+
+var rowAlias = regexp.MustCompile("(?is)\\s+AS\\s+(`[^`]+`|[A-Za-z_][A-Za-z0-9_$]*)\\s*(\\(([^()]*)\\))?\\s+(ON\\s+DUPLICATE\\s+KEY\\s+UPDATE\\b)")
+
+func (s *Session) parseRowAlias(sql string) ([]ast.StmtNode, bool) {
+	m := rowAlias.FindStringSubmatchIndex(sql)
+	if m == nil {
+		return nil, false
+	}
+	alias := strings.Trim(sql[m[2]:m[3]], "`")
+	var colAliases []string
+	if m[6] >= 0 {
+		for _, c := range strings.Split(sql[m[6]:m[7]], ",") {
+			colAliases = append(colAliases, strings.Trim(strings.TrimSpace(c), "`"))
+		}
+	}
+	stripped := sql[:m[0]] + " " + sql[m[8]:]
+	stmts, _, err := s.parser.Parse(stripped, "", "")
+	if err != nil || len(stmts) != 1 {
+		return nil, false
+	}
+	ins, ok := stmts[0].(*ast.InsertStmt)
+	if !ok || len(ins.OnDuplicate) == 0 {
+		return nil, false
+	}
+	// alias column -> table column (by position for a column alias list)
+	cols := map[string]string{}
+	var target []string
+	for _, c := range ins.Columns {
+		target = append(target, c.Name.O)
+	}
+	if len(target) == 0 {
+		if _, tn := tableSourceOf(ins.Table); tn != nil {
+			if t := s.ctx().ManagedTable(tn); t != nil {
+				target = t.Columns
+			}
+		}
+	}
+	if colAliases != nil {
+		if len(colAliases) != len(target) {
+			return nil, false
+		}
+		for i, a := range colAliases {
+			cols[strings.ToLower(a)] = target[i]
+		}
+	}
+	v := &rowAliasBinder{alias: strings.ToLower(alias), cols: cols}
+	for _, a := range ins.OnDuplicate {
+		e, _ := a.Expr.Accept(v)
+		a.Expr = e.(ast.ExprNode)
+	}
+	return stmts, !v.bad
+}
+
+type rowAliasBinder struct {
+	alias string
+	cols  map[string]string
+	bad   bool
+}
+
+func (v *rowAliasBinder) Enter(n ast.Node) (ast.Node, bool) { return n, false }
+func (v *rowAliasBinder) Leave(n ast.Node) (ast.Node, bool) {
+	ce, ok := n.(*ast.ColumnNameExpr)
+	if !ok || ce.Name.Table.L != v.alias {
+		return n, true
+	}
+	col := ce.Name.Name.O
+	if len(v.cols) > 0 {
+		mapped, ok := v.cols[ce.Name.Name.L]
+		if !ok {
+			v.bad = true
+			return n, true
+		}
+		col = mapped
+	}
+	return &ast.ValuesExpr{Column: &ast.ColumnNameExpr{Name: &ast.ColumnName{Name: ast.NewCIStr(col)}}}, true
 }

@@ -981,6 +981,11 @@ func TestUpserts(t *testing.T) {
 	affected("INSERT IGNORE INTO account (id, email) VALUES (1, 'other'), (50, 'new@x.com'), (51, 'fresh@x.com')", 1)
 	expect(t, rows(t, a, "SHOW WARNINGS"), "Warning|1062|Duplicate entry '1' for key 'account.PRIMARY'",
 		"Warning|1062|Duplicate entry 'new@x.com' for key 'account.email_uq'")
+	// MySQL 8.0.19 row aliases.
+	mustExec(t, a, "INSERT INTO account (id, email, visits) VALUES (50, 'new@x.com', 4) AS new ON DUPLICATE KEY UPDATE visits = new.visits + 1")
+	expect(t, rows(t, a, "SELECT visits FROM account WHERE email = 'new@x.com'"), "5")
+	mustExec(t, a, "INSERT INTO account (id, email, visits) VALUES (50, 'new@x.com', 7) AS n(i, e, v) ON DUPLICATE KEY UPDATE visits = n.v * 2")
+	expect(t, rows(t, a, "SELECT visits FROM account WHERE email = 'new@x.com'"), "14")
 	mustExec(t, a, "INSERT INTO account (id, email, visits) SELECT 150, 'warn', CAST('12abc' AS SIGNED)")
 	expect(t, rows(t, a, "SHOW WARNINGS"), "Warning|1292|Truncated incorrect INTEGER value: '12abc'")
 	_, err0 := a.ExecContext(ctx, "UPDATE account SET other.visits = 1")
@@ -1612,6 +1617,18 @@ func TestRangeLocks(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustExec(t, t1, "COMMIT")
+
+	// Multi-table UPDATE/DELETE lock their target tables in the branch.
+	mustExec(t, t1, "BEGIN")
+	mustExec(t, t1, "UPDATE customer c JOIN orders o ON o.customer_id = c.id SET c.name = 'Buyer' WHERE o.amount > 1000")
+	ins = run(t2, "INSERT INTO customer (id, name, city) VALUES (95, 'Phantom', 'Gouda')")
+	if !blocked(ins) {
+		t.Fatal("insert into a table locked by a multi-table UPDATE did not wait")
+	}
+	mustExec(t, t1, "COMMIT")
+	if err := <-ins; err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestSQLPreparedAndCreateVariants(t *testing.T) {

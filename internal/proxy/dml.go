@@ -1626,12 +1626,24 @@ func (s *Session) prepareTargets(x *rewrite.Ctx, targets []*multiTarget, join, w
 		}
 		tg.keys = keys
 		a := q(tg.alias)
+		if err := s.lockKeys(tg.t, keys); err != nil {
+			return nil, err
+		}
+		// REPEATABLE READ / SERIALIZABLE: the condition spans other tables,
+		// so the range locked against phantoms is the whole target table in
+		// the branch (conservative; InnoDB locks the gaps it scans).
+		if s.rangeLocking() && !s.serialLocked[tg.t.Name] {
+			if err := s.lockRange(tg.t, "_bm_any", nil, x); err != nil {
+				return nil, err
+			}
+			if s.serialLocked == nil {
+				s.serialLocked = map[string]bool{}
+			}
+			s.serialLocked[tg.t.Name] = true
+		}
 		if len(keys) == 0 {
 			restrictions = append(restrictions, "FALSE")
 			continue
-		}
-		if err := s.lockKeys(tg.t, keys); err != nil {
-			return nil, err
 		}
 		s.txWrites[tg.t.Name] = tg.t
 		if err := s.copyUp(x, tg.t, tg.alias, keys, ""); err != nil {
