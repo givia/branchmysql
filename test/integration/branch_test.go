@@ -972,6 +972,10 @@ func TestUpserts(t *testing.T) {
 
 	// INSERT IGNORE skips rows that conflict on the PK or a UNIQUE key.
 	affected("INSERT IGNORE INTO account (id, email) VALUES (1, 'other'), (50, 'new@x.com'), (51, 'fresh@x.com')", 1)
+	expect(t, rows(t, a, "SHOW WARNINGS"), "Warning|1062|Duplicate entry '1' for key 'account.PRIMARY'",
+		"Warning|1062|Duplicate entry 'new@x.com' for key 'account.email_uq'")
+	_, err0 := a.ExecContext(ctx, "UPDATE account SET other.visits = 1")
+	expectErr(t, err0, 1054)
 
 	// Plain INSERT still reports both kinds of duplicates.
 	_, err := a.ExecContext(ctx, "INSERT INTO account (email) VALUES ('NEW@x.com')")

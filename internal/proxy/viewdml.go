@@ -214,7 +214,7 @@ type viewMap struct {
 // expandViewTargets rewrites logical views in the top-level table references
 // of a DML statement into their base tables; it returns the extra WHERE and
 // the column mappings of views that rename or compute columns.
-func (s *Session) expandViewTargets(x *rewrite.Ctx, refs *ast.TableRefsClause, kind string, targets map[string]bool) (ast.ExprNode, []*viewMap, error) {
+func (s *Session) expandViewTargets(x *rewrite.Ctx, refs *ast.TableRefsClause, kind string, targets map[string]bool, assigned ...*ast.Assignment) (ast.ExprNode, []*viewMap, error) {
 	if refs == nil || refs.TableRefs == nil {
 		return nil, nil, nil
 	}
@@ -232,7 +232,19 @@ func (s *Session) expandViewTargets(x *rewrite.Ctx, refs *ast.TableRefsClause, k
 		}
 		base, where, from, cols, ok := s.mergeView(x, src.tn)
 		if ok && cols != nil && len(srcs) > 1 {
-			ok = false // column mapping in multi-table statements: not handled
+			// Column mapping in multi-table statements: not handled, but an
+			// assignment to a computed column is MySQL's 1348 first.
+			if kind == "UPDATE" && assigned != nil {
+				for _, a := range assigned {
+					if strings.EqualFold(a.Column.Table.O, src.alias) {
+						l := strings.ToLower(a.Column.Name.O)
+						if _, isView := cols.expr[l]; isView && cols.plain[l] == "" {
+							return nil, nil, mysql.NewError(1348, fmt.Sprintf("Column '%s' is not updatable", a.Column.Name.O))
+						}
+					}
+				}
+			}
+			ok = false
 		}
 		if !ok {
 			if isTarget {
@@ -270,7 +282,7 @@ func (s *Session) prepareViewDML(x *rewrite.Ctx, st ast.StmtNode) error {
 		if len(targets) == 0 {
 			targets = nil // single-table form: the one table is the target
 		}
-		cond, maps, err := s.expandViewTargets(x, n.TableRefs, "UPDATE", targets)
+		cond, maps, err := s.expandViewTargets(x, n.TableRefs, "UPDATE", targets, n.List...)
 		if err != nil {
 			return err
 		}

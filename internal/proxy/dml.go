@@ -434,7 +434,8 @@ func (s *Session) doUpdate(x *rewrite.Ctx, n *ast.UpdateStmt, sql string, args [
 	for _, a := range n.List {
 		c := a.Column
 		if c.Table.O != "" && !strings.EqualFold(c.Table.O, alias) {
-			return nil, rewrite.Unsupported("UPDATE assigning columns of another table")
+			// A single-table UPDATE has no other table.
+			return nil, mysql.NewError(mysql.ER_BAD_FIELD_ERROR, fmt.Sprintf("Unknown column '%s.%s' in 'field list'", c.Table.O, c.Name.O))
 		}
 		if catalog.IsMetaColumn(c.Name.O) || !t.HasColumn(c.Name.O) {
 			return nil, mysql.NewError(mysql.ER_BAD_FIELD_ERROR, fmt.Sprintf("Unknown column '%s' in 'field list'", c.Name.O))
@@ -1082,6 +1083,14 @@ func (s *Session) insertRows(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table
 			replaceKeys = append(replaceKeys, conflicts...)
 		case n.IgnoreErr:
 			keep[r] = false
+			// MySQL reports each skipped row as a warning.
+			var me error
+			if s.kid(t, conflicts[0]) == s.kid(t, keys[r]) || keys[r] == nil {
+				me = dupError(t, conflicts[0])
+			} else {
+				me = s.uniqueDupError(x, t, row, colIdx)
+			}
+			s.extraWarnings = append(s.extraWarnings, me.(*mysql.MyError))
 		default:
 			if s.kid(t, conflicts[0]) == s.kid(t, keys[r]) || keys[r] == nil {
 				return nil, dupError(t, conflicts[0])
@@ -1904,7 +1913,8 @@ func (s *Session) doUpdateKeysFrom(x *rewrite.Ctx, n *ast.UpdateStmt, t *catalog
 	for _, a := range n.List {
 		c := a.Column
 		if c.Table.O != "" && !strings.EqualFold(c.Table.O, alias) {
-			return nil, rewrite.Unsupported("UPDATE assigning columns of another table")
+			// A single-table UPDATE has no other table.
+			return nil, mysql.NewError(mysql.ER_BAD_FIELD_ERROR, fmt.Sprintf("Unknown column '%s.%s' in 'field list'", c.Table.O, c.Name.O))
 		}
 		if catalog.IsMetaColumn(c.Name.O) || !t.HasColumn(c.Name.O) {
 			return nil, mysql.NewError(mysql.ER_BAD_FIELD_ERROR, fmt.Sprintf("Unknown column '%s' in 'field list'", c.Name.O))
@@ -2271,7 +2281,8 @@ func (s *Session) upsertMovingKeys(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog
 		if len(refs) > 0 {
 			sel, ok := n.Select.(*ast.SelectStmt)
 			if !ok || sel.Fields == nil {
-				return nil, rewrite.Unsupported("ON DUPLICATE KEY UPDATE referring to columns of a set operation")
+				// MySQL: columns of a UNION can't be referred to.
+				return nil, mysql.NewError(mysql.ER_BAD_FIELD_ERROR, fmt.Sprintf("Unknown column '%s' in 'field list'", refs[0].Name.O))
 			}
 			// MySQL: a grouped / aggregated SELECT's columns can't be used.
 			agg := sel.GroupBy != nil

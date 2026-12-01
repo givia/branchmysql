@@ -71,6 +71,7 @@ type Session struct {
 	ignoreErrs      bool              // running UPDATE/DELETE IGNORE
 	tableLocks      map[string]string // LOCK TABLES in effect: table -> READ/WRITE
 	weights         map[string]string // collation weights of string key values
+	extraWarnings   []*mysql.MyError  // warnings the proxy itself raised (rows IGNOREd)
 
 	// Warnings of the user's statement when the proxy ran statements of its
 	// own after it (COMMIT, checks, ALTER for auto-manage): MySQL's
@@ -626,6 +627,7 @@ func (s *Session) handle(sql string, args []any, binary bool) (r *mysql.Result, 
 	}()
 	s.pendingWarnings, s.keepWarnings = nil, false
 	s.pendingMulti = nil
+	s.extraWarnings = nil
 	for {
 		r, err = s.handle0(sql, args, binary)
 		var ra *retryAfter
@@ -651,6 +653,9 @@ func (s *Session) handle(sql string, args []any, binary bool) (r *mysql.Result, 
 				r, err = nil, lerr
 			}
 		}
+	}
+	if err == nil && len(s.extraWarnings) > 0 {
+		s.mergeExtraWarnings(r)
 	}
 	if !s.keepWarnings {
 		s.lastWarnings = s.pendingWarnings
@@ -1701,4 +1706,34 @@ func boolConst(e ast.ExprNode) (bool, bool) {
 		}
 	}
 	return false, false
+}
+
+// mergeExtraWarnings puts the proxy's own warnings before the backend's in
+// what SHOW WARNINGS returns, and counts them in the OK packet.
+func (s *Session) mergeExtraWarnings(r *mysql.Result) {
+	var vals [][]any
+	for _, w := range s.extraWarnings {
+		vals = append(vals, []any{"Warning", int64(w.Code), w.Message})
+	}
+	if s.pendingWarnings != nil && s.pendingWarnings.Resultset != nil {
+		for _, row := range textRows(s.pendingWarnings) {
+			var v []any
+			for _, c := range row {
+				if c == nil {
+					v = append(v, nil)
+				} else {
+					v = append(v, *c)
+				}
+			}
+			vals = append(vals, v)
+		}
+	}
+	rs, err := mysql.BuildSimpleTextResultset([]string{"Level", "Code", "Message"}, vals)
+	if err != nil {
+		return
+	}
+	s.pendingWarnings = &mysql.Result{Resultset: rs}
+	if r != nil {
+		r.Warnings += uint16(len(s.extraWarnings))
+	}
 }
