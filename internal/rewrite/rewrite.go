@@ -39,6 +39,10 @@ type Ctx struct {
 	// information_schema table (lower-case name), or "" to leave it.
 	InfoSchema func(table string) string
 
+	// ColumnNames, when set, returns the result column names of a SELECT
+	// (MySQL's own expansion of *).
+	ColumnNames func(sql string) ([]string, error)
+
 	// Shadowed holds the session's temporary tables ("db.name", lower
 	// case): they hide branched tables and views of the same name.
 	Shadowed map[string]bool
@@ -274,8 +278,14 @@ func (v *visitor) Enter(n ast.Node) (ast.Node, bool) {
 			}
 			if len(lv.Cols) > 0 {
 				if err := applyViewColumns(rs, lv.Cols); err != nil {
-					v.err = err
-					return n, true
+					// SELECT * (or a list MySQL expands differently): ask
+					// MySQL for the columns, then rename them by position.
+					wrapped, werr := v.renameViewColumns(lv)
+					if werr != nil {
+						v.err = werr
+						return n, true
+					}
+					rs = wrapped
 				}
 			}
 			if n.AsName.L == "" {
@@ -583,3 +593,27 @@ func (f *fieldNamer) Enter(n ast.Node) (ast.Node, bool) {
 	return n, false
 }
 func (f *fieldNamer) Leave(n ast.Node) (ast.Node, bool) { return n, true }
+
+// renameViewColumns builds SELECT c1 AS col1, ... FROM (<view>) for a view
+// whose column list renames a SELECT * by position.
+func (v *visitor) renameViewColumns(lv *catalog.View) (ast.ResultSetNode, error) {
+	if v.x.ColumnNames == nil {
+		return nil, Unsupported("a view column list over SELECT *")
+	}
+	names, err := v.x.ColumnNames(lv.SQL)
+	if err != nil {
+		return nil, err
+	}
+	if len(names) != len(lv.Cols) {
+		return nil, mysql.NewError(1353, "In definition of view, derived table or common table expression, SELECT list and column names list have different column counts")
+	}
+	var fields []string
+	for i, n := range names {
+		fields = append(fields, "`_bm_vc`."+q(n)+" AS "+q(lv.Cols[i]))
+	}
+	st, err := v.x.ParseOne("SELECT " + strings.Join(fields, ", ") + " FROM (" + lv.SQL + ") AS `_bm_vc`")
+	if err != nil {
+		return nil, err
+	}
+	return st.(ast.ResultSetNode), nil
+}

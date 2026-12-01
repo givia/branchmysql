@@ -1518,6 +1518,10 @@ func TestLogicalViews(t *testing.T) {
 	expect(t, rows(t, a, "SELECT name FROM customer WHERE id = 3"), "Carol+")
 	_, err = a.ExecContext(ctx, "UPDATE renamed r JOIN orders o ON o.customer_id = r.cid SET r.plus1 = 1")
 	expectErr(t, err, 1348)
+	// A column list renaming SELECT *.
+	mustExec(t, a, "CREATE VIEW starred (x, y, z) AS SELECT * FROM orders")
+	expect(t, columns(t, a, "SELECT * FROM starred"), "x", "y", "z")
+	expect(t, rows(t, a, "SELECT COUNT(*) FROM starred WHERE x = 12"), "1")
 	// INSERT into a join view whose columns all come from one table.
 	mustExec(t, a, "CREATE VIEW cust_orders AS SELECT o.id, o.customer_id, o.amount FROM orders o JOIN customer c ON c.id = o.customer_id")
 	mustExec(t, a, "INSERT INTO cust_orders (id, customer_id, amount) VALUES (500, 1, 9)")
@@ -2190,7 +2194,7 @@ func TestTablesWithoutPrimaryKey(t *testing.T) {
 	expect(t, rows(t, integ, "SELECT msg, n FROM log ORDER BY msg, n"), "a|1", "a|1", "b|2")
 	// Introspection shows the application's table: no primary key.
 	ddl := rows(t, a, "SHOW CREATE TABLE log")[0]
-	if strings.Contains(ddl, "PRIMARY") || strings.Contains(ddl, "_bm_") {
+	if strings.Contains(ddl, "PRIMARY") || strings.Contains(ddl, "_bm_") || strings.Contains(ddl, "AUTO_INCREMENT") {
 		t.Fatalf("SHOW CREATE TABLE leaks the row id: %s", ddl)
 	}
 	expect(t, rows(t, a, "SELECT COUNT(*) FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'log'"), "0")

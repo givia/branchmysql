@@ -173,6 +173,7 @@ func logicalPosition(t *catalog.Table, ix, c string) int {
 }
 
 var (
+	autoIncOption = regexp.MustCompile(` AUTO_INCREMENT=\d+`)
 	createColLine = regexp.MustCompile("^  `((?:[^`]|``)+)` ")
 	createKeyLine = regexp.MustCompile("^  (UNIQUE )?KEY `((?:[^`]|``)+)` \\((.*)\\)(.*)$")
 )
@@ -256,6 +257,12 @@ func (s *Session) showCreateTable(sql string, t *catalog.Table) (*mysql.Result, 
 		}
 		out = append(out, fmt.Sprintf("  CONSTRAINT %s FOREIGN KEY (%s) REFERENCES %s (%s)",
 			catalog.QuoteIdent(f.Name), strings.Join(cc, ","), catalog.QuoteIdent(f.Parent), strings.Join(pc, ",")))
+	}
+	if t.HiddenKey() {
+		// The table option counts the invisible row id.
+		for i := range tail {
+			tail[i] = autoIncOption.ReplaceAllString(tail[i], "")
+		}
 	}
 	ddl := strings.Join(head, "\n") + "\n" + strings.Join(out, ",\n") + "\n" + strings.Join(tail, "\n")
 	rows[0][ddlCol] = &ddl

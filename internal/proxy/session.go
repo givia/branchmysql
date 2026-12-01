@@ -253,7 +253,7 @@ func (s *Session) refreshSQLMode() error {
 }
 
 func (s *Session) ctx() *rewrite.Ctx {
-	return &rewrite.Ctx{Cat: s.p.cat, CurrentDB: s.db, Chain: s.chain, Opts: s.opts, Parser: s.parser, NoBackslash: s.noBackslash, InfoSchema: s.infoSchema, Shadowed: s.tempTables}
+	return &rewrite.Ctx{Cat: s.p.cat, CurrentDB: s.db, Chain: s.chain, Opts: s.opts, Parser: s.parser, NoBackslash: s.noBackslash, InfoSchema: s.infoSchema, Shadowed: s.tempTables, ColumnNames: s.columnNames}
 }
 
 func (s *Session) updateStatus() {
@@ -1924,4 +1924,29 @@ func (s *Session) allTemporary(tns []*ast.TableName) bool {
 		}
 	}
 	return true
+}
+
+// columnNames returns the result columns of a SELECT over branched tables.
+func (s *Session) columnNames(sql string) ([]string, error) {
+	x := s.ctx()
+	st, err := x.ParseOne(sql)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := x.Rewrite(st); err != nil {
+		return nil, err
+	}
+	out, err := x.Restore(st)
+	if err != nil {
+		return nil, err
+	}
+	r, err := s.be.Execute("SELECT * FROM (" + out + ") AS `_bm_vc` LIMIT 0")
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, f := range r.Fields {
+		names = append(names, string(f.Name))
+	}
+	return names, nil
 }
