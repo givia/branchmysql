@@ -364,6 +364,7 @@ func (s *Session) rawMulti(query string) any {
 	}
 	defer func() {
 		if err := s.be.SetMultiStatements(false); err != nil {
+			s.logf("multi-statements off: %v", err)
 			s.broken = true
 		}
 	}()
@@ -374,11 +375,13 @@ func (s *Session) rawMulti(query string) any {
 			m.Err = unwrapMyError(err)
 			return
 		}
-		r.Status = s.statusFlags()
-		m.Results = append(m.Results, r)
+		m.Results = append(m.Results, r) // (Status still drives ExecuteMultiple's loop)
 	})
 	if err != nil && m.Err == nil {
 		m.Err = err
+	}
+	for _, r := range m.Results {
+		r.Status = s.statusFlags()
 	}
 	s.updateStatus()
 	if len(m.Results) == 0 {
@@ -408,21 +411,26 @@ func (s *Session) callBinary(sql string) (*mysql.Result, error) {
 	m := &server.MultiResult{}
 	err = st.ExecuteProcedureMultiResults(func(r *mysql.Result, err error) error {
 		if err != nil {
-			return err
+			m.Err = unwrapMyError(err)
+			return nil
 		}
 		m.Results = append(m.Results, r)
 		return nil
 	})
-	if err != nil {
-		return nil, err
+	if err == nil {
+		err = m.Err
 	}
 	if len(m.Results) == 0 {
+		if err != nil {
+			return nil, unwrapMyError(err)
+		}
 		return &mysql.Result{}, nil
 	}
+	m.Err = err
 	for _, r := range m.Results {
 		r.Status = s.statusFlags()
 	}
-	if len(m.Results) > 1 {
+	if len(m.Results) > 1 || m.Err != nil {
 		s.pendingMulti = m
 	}
 	return m.Results[0], nil

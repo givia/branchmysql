@@ -1895,8 +1895,16 @@ func TestCallMultiResults(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	db.SetMaxOpenConns(1)
+	var connBefore, connAfter int64
+	if err := db.QueryRow("SELECT CONNECTION_ID()").Scan(&connBefore); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := db.Exec("DROP PROCEDURE IF EXISTS three; CREATE PROCEDURE three() BEGIN DECLARE x INT DEFAULT 3; SELECT x; END"); err != nil {
 		t.Fatal(err)
+	}
+	if err := db.QueryRow("SELECT CONNECTION_ID()").Scan(&connAfter); err != nil || connAfter != connBefore {
+		t.Fatalf("connection replaced after a native multi-statement query: %d -> %d (%v)", connBefore, connAfter, err)
 	}
 	var three int
 	if err := db.QueryRow("CALL three()").Scan(&three); err != nil || three != 3 {
@@ -1930,6 +1938,27 @@ func TestCallMultiResults(t *testing.T) {
 	var echo int
 	if err := db.QueryRow("CALL three_plus(?)", 39).Scan(&echo); err != nil || echo != 42 {
 		t.Fatalf("CALL three_plus(?): %v %v", echo, err)
+	}
+	// A result set, then an error raised by the procedure.
+	if _, err := db.Exec("DROP PROCEDURE IF EXISTS sig;\nCREATE PROCEDURE sig(ret INT)\nBEGIN\n SELECT ret;\n SIGNAL SQLSTATE '45001' SET MESSAGE_TEXT = \"an error\", MYSQL_ERRNO = 45001;\nEND"); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{"CALL sig(42)", "CALL sig(43)", "CALL sig(?)"} {
+		var qargs []any
+		if strings.Contains(q, "?") {
+			qargs = []any{44}
+		}
+		sr, err := db.Query(q, qargs...)
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		for sr.Next() {
+		}
+		sr.NextResultSet()
+		sr.Close()
+	}
+	if err := db.Ping(); err != nil {
+		t.Fatal(err)
 	}
 	expect(t, rows(t, a, "SELECT 1"), "1")
 	// The connection stays usable.
