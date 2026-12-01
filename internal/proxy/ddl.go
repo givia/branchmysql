@@ -69,9 +69,10 @@ func branchIndexParts(t *catalog.Table, parts []*ast.IndexPartSpecification) ([]
 		}
 		p.Desc = false
 		out = append(out, p)
-		if p.Length <= 0 { // the parser uses -1 for "no prefix length"
-			listed[strings.ToLower(p.Column.Name.O)] = true
-		}
+		// A key column already in the index (even as a prefix) is not
+		// appended again: MySQL refuses duplicate columns (1060), and
+		// InnoDB appends the full primary key to secondary indexes anyway.
+		listed[strings.ToLower(p.Column.Name.O)] = true
 	}
 	for _, pk := range t.PK {
 		if !listed[strings.ToLower(pk)] {

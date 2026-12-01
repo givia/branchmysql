@@ -567,6 +567,16 @@ func TestUnsupportedIsExplicit(t *testing.T) {
 	_, err = a.ExecContext(ctx, "SELECT id FROM customer USE INDEX (no_such_index)")
 	expectErr(t, err, 1176)
 	expect(t, rows(t, a, "SELECT _rowid, name FROM customer WHERE _rowid = 4"), "4|Dave")
+	// A literal column is named after its value, as in MySQL.
+	lr, err := a.QueryContext(ctx, "SELECT '0', name FROM customer WHERE id = 4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cols, _ := lr.Columns()
+	lr.Close()
+	if cols[0] != "0" {
+		t.Fatalf("literal column named %q", cols[0])
+	}
 
 	// SHOW WARNINGS describes the user's statement, not the proxy's COMMIT.
 	mustExec(t, a, "SET SESSION sql_mode = ''")
@@ -1030,13 +1040,21 @@ func TestMultiTableDML(t *testing.T) {
 	expectErr(t, err, 1235) // branched and unbranched targets together
 
 	// IGNORE turns "Subquery returns more than 1 row" into a skipped row.
-	const multi = "c.name <> (SELECT 'zz' FROM customer c2 WHERE c2.id >= c.id)"
+	mustExec(t, e.backend, "CREATE TABLE nums (n INT)")
+	mustExec(t, e.backend, "INSERT INTO nums VALUES (1), (1), (5)")
+	const multi = "c.name <> (SELECT 'zz' FROM nums WHERE nums.n >= c.id)"
 	_, err = a.ExecContext(context.Background(), "DELETE c, o FROM customer c JOIN orders o ON o.customer_id = c.id WHERE "+multi)
 	expectErr(t, err, 1242)
 	affected("DELETE IGNORE c, o FROM customer c JOIN orders o ON o.customer_id = c.id WHERE "+multi, 0)
 	affected("UPDATE IGNORE customer c SET name = 'Z' WHERE "+multi, 1) // id 5: one row
 	affected("DELETE IGNORE FROM c USING customer c WHERE "+multi, 1)
 	expect(t, rows(t, a, "SELECT id, name FROM customer ORDER BY id"), "1|Alice")
+	// Subqueries may not read the target table directly (MySQL's 1093).
+	_, err = a.ExecContext(context.Background(), "UPDATE customer c SET name = 'x' WHERE c.id IN (SELECT id FROM customer)")
+	expectErr(t, err, 1093)
+	_, err = a.ExecContext(context.Background(), "DELETE c FROM customer c WHERE c.id IN (SELECT id FROM customer)")
+	expectErr(t, err, 1093)
+	affected("UPDATE customer c SET name = 'Alice' WHERE c.id IN (SELECT id FROM (SELECT id FROM customer) d)", 0)
 
 	// Moving keys of one target, with values from the joined table.
 	affected("UPDATE orders o JOIN customer c ON o.customer_id = c.id SET o.id = o.id + c.id * 100 WHERE c.name = 'Alice'", 2)
@@ -1052,6 +1070,13 @@ func TestSchemaChanges(t *testing.T) {
 	mustExec(t, integ, "BRANCH CREATE A")
 	a := e.conn(t, "A")
 	mustExec(t, a, "UPDATE customer SET city = 'Branch' WHERE id = 1")
+
+	// Indexes with a prefix of a primary-key column.
+	mustExec(t, e.backend, "CREATE TABLE pfx (code VARCHAR(20) NOT NULL, n INT, PRIMARY KEY (code), KEY k (code(4), n))")
+	mustExec(t, integ, "BRANCH MANAGE pfx")
+	mustExec(t, integ, "ALTER TABLE pfx DROP INDEX k, ADD INDEX (code(3), n)")
+	mustExec(t, a, "INSERT INTO pfx VALUES ('abcdef', 1)")
+	expect(t, rows(t, a, "SELECT n FROM pfx WHERE code = 'abcdef'"), "1")
 
 	// Columns: the schema is shared, data stays per branch.
 	mustExec(t, integ, "ALTER TABLE customer ADD COLUMN phone VARCHAR(20) NULL AFTER name")
@@ -1095,7 +1120,7 @@ func TestSchemaChanges(t *testing.T) {
 	expect(t, rows(t, integ, "SELECT amount FROM purchase WHERE id = 10"), "100")
 	mustExec(t, integ, "ALTER TABLE purchase RENAME TO orders, COMMENT = 'orders'")
 	expect(t, rows(t, a, "SELECT amount FROM orders WHERE id = 10"), "1")
-	expect(t, rows(t, integ, "BRANCH TABLES"), "customer|1|id|id", "orders|2|id|NULL")
+	expect(t, rows(t, integ, "BRANCH TABLES"), "customer|1|id|id", "orders|2|id|NULL", "pfx|3|code|NULL")
 }
 
 func TestIntrospection(t *testing.T) {

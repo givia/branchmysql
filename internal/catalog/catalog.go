@@ -66,6 +66,9 @@ type Table struct {
 	// PKDefault holds each PK column's literal default (nil: none, or an
 	// expression default). Used when an INSERT omits the column or says DEFAULT.
 	PKDefault []*string
+	// PKNoDefault marks PK columns without any default (MySQL then uses the
+	// type's implicit default, 0 or '', or fails in strict mode).
+	PKNoDefault []bool
 	// Uniques are the table's logical UNIQUE keys. Physically they are plain
 	// indexes (several versions of a row share the value); the proxy enforces
 	// uniqueness among the rows visible in each branch.
@@ -602,6 +605,7 @@ type colInfo struct {
 	name, dataType, extra, columnType string
 	generated                         bool
 	def                               *string
+	noDefault                         bool
 }
 
 type indexInfo struct {
@@ -628,10 +632,12 @@ func describeColumns(conn *client.Conn, db, table string) ([]colInfo, error) {
 		ci.columnType, _ = r.GetString(i, 3)
 		gen, _ := r.GetString(i, 4)
 		ci.generated = gen != ""
-		if isNull, _ := r.IsNull(i, 5); !isNull && !strings.Contains(strings.ToUpper(ci.extra), "DEFAULT_GENERATED") {
+		isNull, _ := r.IsNull(i, 5)
+		if !isNull && !strings.Contains(strings.ToUpper(ci.extra), "DEFAULT_GENERATED") {
 			d, _ := r.GetString(i, 5)
 			ci.def = &d
 		}
+		ci.noDefault = isNull && !strings.Contains(strings.ToLower(ci.extra), "auto_increment")
 		cols = append(cols, ci)
 	}
 	if len(cols) == 0 {
@@ -713,6 +719,7 @@ func describeManaged(conn *client.Conn, db, name string, pk []string, uniques []
 		k, _ := keyKind(ci.dataType, ci.columnType)
 		t.PKKind = append(t.PKKind, k)
 		t.PKDefault = append(t.PKDefault, ci.def)
+		t.PKNoDefault = append(t.PKNoDefault, ci.noDefault)
 	}
 	for _, u := range uniques {
 		for _, c := range u.Cols {
@@ -1028,8 +1035,15 @@ func (c *Catalog) ManageTable(conn *client.Conn, name string) error {
 		}
 		cols := []string{QuoteIdent(ColBranch)}
 		cols = append(cols, ix.columns...)
+		var bare []string // index columns without prefix lengths
+		for _, col := range ix.columns {
+			if i := strings.LastIndex(col, "`("); i > 0 {
+				col = col[:i+1]
+			}
+			bare = append(bare, col)
+		}
 		for _, p := range pkq {
-			if !contains(ix.columns, p) {
+			if !contains(bare, p) { // MySQL refuses a column twice, even as a prefix
 				cols = append(cols, p)
 			}
 		}

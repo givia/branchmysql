@@ -530,6 +530,11 @@ func (f *fieldNamer) Enter(n ast.Node) (ast.Node, bool) {
 			if _, isCol := field.Expr.(*ast.ColumnNameExpr); isCol {
 				continue
 			}
+			// A literal is named after its value ('0' -> 0), which the
+			// rewrite doesn't change.
+			if _, isLit := field.Expr.(ast.ValueExpr); isLit {
+				continue
+			}
 			if txt := strings.TrimSpace(field.Text()); txt != "" {
 				field.AsName = ast.NewCIStr(txt)
 			}

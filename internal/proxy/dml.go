@@ -412,6 +412,13 @@ func (s *Session) doUpdate(x *rewrite.Ctx, n *ast.UpdateStmt, sql string, args [
 		return nil, rewrite.Unsupported("WITH ... UPDATE on branched tables")
 	}
 	alias := aliasOf(ts, tn)
+	nodes := []ast.Node{n.Where}
+	for _, a := range n.List {
+		nodes = append(nodes, a.Expr)
+	}
+	if err := selfReference(t, alias, nodes...); err != nil {
+		return nil, err
+	}
 	for _, a := range n.List {
 		if t.PKIndex(a.Column.Name.O) >= 0 {
 			return s.doUpdateKeys(x, n, t, alias)
@@ -483,6 +490,9 @@ func (s *Session) doDelete(x *rewrite.Ctx, n *ast.DeleteStmt, sql string, args [
 		return nil, rewrite.Unsupported("WITH ... DELETE on branched tables")
 	}
 	alias := aliasOf(ts, tn)
+	if err := selfReference(t, alias, n.Where); err != nil {
+		return nil, err
+	}
 	ignore := ""
 	if n.IgnoreErr {
 		ignore = "IGNORE "
@@ -811,6 +821,7 @@ func (s *Session) materializeSelect(x *rewrite.Ctx, n *ast.InsertStmt) error {
 // KEY UPDATE / REPLACE path, run inside writeTx.
 func (s *Session) insertRows(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table) (*mysql.Result, error) {
 	upsert := len(n.OnDuplicate) > 0
+	fromSelect := n.Select != nil
 	if n.Select != nil {
 		if err := s.materializeSelect(x, n); err != nil {
 			return nil, err
@@ -856,6 +867,18 @@ func (s *Session) insertRows(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table
 				return nil, nil
 			}
 			if _, isDefault := e.(*ast.DefaultExpr); e == nil || isDefault {
+				if i < len(t.PKNoDefault) && t.PKNoDefault[i] {
+					if !fromSelect && strings.Contains(s.sqlMode, "STRICT_") && !n.IgnoreErr {
+						return nil, mysql.NewError(1364, fmt.Sprintf("Field '%s' doesn't have a default value", p))
+					}
+					// No default: MySQL inserts the type's implicit default.
+					implicit := ""
+					if t.PKKind[i] != catalog.KeyString {
+						implicit = "0"
+					}
+					k = append(k, implicit)
+					continue
+				}
 				if i >= len(t.PKDefault) || t.PKDefault[i] == nil {
 					return nil, rewrite.Unsupported(fmt.Sprintf("omitting primary key column '%s' (no literal default) in INSERT into a branched table", p))
 				}
@@ -1770,6 +1793,11 @@ func (s *Session) doDeleteMulti(x *rewrite.Ctx, n *ast.DeleteStmt) (*mysql.Resul
 	if unmanagedTarget && len(targets) > 0 {
 		return nil, rewrite.Unsupported("a multi-table DELETE from branched and unbranched tables together")
 	}
+	for _, tg := range targets {
+		if err := selfReference(tg.t, tg.alias, n.Where); err != nil {
+			return nil, err
+		}
+	}
 	if len(targets) == 0 {
 		// Only unbranched tables are deleted from; branched ones are read.
 		return s.generic(x, n, "", nil, false)
@@ -2193,6 +2221,16 @@ func (s *Session) upsertMovingKeys(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog
 			if !ok || sel.Fields == nil {
 				return nil, rewrite.Unsupported("ON DUPLICATE KEY UPDATE referring to columns of a set operation")
 			}
+			// MySQL: a grouped / aggregated SELECT's columns can't be used.
+			agg := sel.GroupBy != nil || sel.Distinct
+			for _, f := range sel.Fields.Fields {
+				if f.Expr != nil {
+					f.Expr.Accept(&aggFinder{found: &agg})
+				}
+			}
+			if agg {
+				return nil, mysql.NewError(mysql.ER_BAD_FIELD_ERROR, fmt.Sprintf("Unknown column '%s' in 'field list'", refs[0].Name.O))
+			}
 			for i, c := range refs {
 				cc := *c
 				sel.Fields.Fields = append(sel.Fields.Fields, &ast.SelectField{
@@ -2409,6 +2447,66 @@ func (v *refBinder) Leave(n ast.Node) (ast.Node, bool) {
 				return v.vals[i], true
 			}
 		}
+	}
+	return n, true
+}
+
+type aggFinder struct{ found *bool }
+
+func (f *aggFinder) Enter(n ast.Node) (ast.Node, bool) {
+	switch n.(type) {
+	case *ast.SubqueryExpr:
+		return n, true
+	case *ast.AggregateFuncExpr:
+		*f.found = true
+		return n, true
+	}
+	return n, false
+}
+func (f *aggFinder) Leave(n ast.Node) (ast.Node, bool) { return n, true }
+
+// selfReference: MySQL refuses an UPDATE/DELETE whose subqueries read the
+// target table directly (not through a materialized derived table), 1093.
+func selfReference(t *catalog.Table, alias string, nodes ...ast.Node) error {
+	f := &selfRefFinder{name: t.Name}
+	for _, n := range nodes {
+		if n == nil || reflect.ValueOf(n).IsNil() {
+			continue
+		}
+		n.Accept(f)
+		if f.found {
+			return mysql.NewError(1093, fmt.Sprintf("You can't specify target table '%s' for update in FROM clause", alias))
+		}
+	}
+	return nil
+}
+
+type selfRefFinder struct {
+	name  string
+	depth int
+	found bool
+}
+
+func (f *selfRefFinder) Enter(n ast.Node) (ast.Node, bool) {
+	switch v := n.(type) {
+	case *ast.SubqueryExpr:
+		f.depth++
+	case *ast.TableSource:
+		switch v.Source.(type) {
+		case *ast.SelectStmt, *ast.SetOprStmt:
+			return n, true // derived table: materialized, allowed
+		}
+	case *ast.TableName:
+		if f.depth > 0 && strings.EqualFold(v.Name.O, f.name) {
+			f.found = true
+		}
+	}
+	return n, f.found
+}
+
+func (f *selfRefFinder) Leave(n ast.Node) (ast.Node, bool) {
+	if _, ok := n.(*ast.SubqueryExpr); ok {
+		f.depth--
 	}
 	return n, true
 }
