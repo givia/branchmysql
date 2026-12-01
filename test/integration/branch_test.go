@@ -569,6 +569,13 @@ func TestUnsupportedIsExplicit(t *testing.T) {
 	expect(t, rows(t, a, "SELECT id FROM customer FORCE INDEX (city_lookup) WHERE city = 'Delft'"), "4")
 	_, err = a.ExecContext(ctx, "SELECT id FROM customer USE INDEX (no_such_index)")
 	expectErr(t, err, 1176)
+	if !strings.Contains(err.Error(), "in table 'customer'") {
+		t.Fatalf("1176 message names the internal alias: %v", err)
+	}
+	mustExec(t, a, "PREPARE mx FROM 'SELECT max(id) FROM customer'")
+	if cols := columns(t, a, "EXECUTE mx"); cols[0] != "max(id)" {
+		t.Fatalf("EXECUTE column named %q", cols[0])
+	}
 	expect(t, rows(t, a, "SELECT _rowid, name FROM customer WHERE _rowid = 4"), "4|Dave")
 	// Hex literals as key values.
 	mustExec(t, e.backend, "CREATE TABLE hexkey (b BIGINT UNSIGNED NOT NULL PRIMARY KEY)")
@@ -974,6 +981,8 @@ func TestUpserts(t *testing.T) {
 	affected("INSERT IGNORE INTO account (id, email) VALUES (1, 'other'), (50, 'new@x.com'), (51, 'fresh@x.com')", 1)
 	expect(t, rows(t, a, "SHOW WARNINGS"), "Warning|1062|Duplicate entry '1' for key 'account.PRIMARY'",
 		"Warning|1062|Duplicate entry 'new@x.com' for key 'account.email_uq'")
+	mustExec(t, a, "INSERT INTO account (id, email, visits) SELECT 150, 'warn', CAST('12abc' AS SIGNED)")
+	expect(t, rows(t, a, "SHOW WARNINGS"), "Warning|1292|Truncated incorrect INTEGER value: '12abc'")
 	_, err0 := a.ExecContext(ctx, "UPDATE account SET other.visits = 1")
 	expectErr(t, err0, 1054)
 

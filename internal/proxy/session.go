@@ -71,7 +71,7 @@ type Session struct {
 	ignoreErrs      bool              // running UPDATE/DELETE IGNORE
 	tableLocks      map[string]string // LOCK TABLES in effect: table -> READ/WRITE
 	weights         map[string]string // collation weights of string key values
-	extraWarnings   []*mysql.MyError  // warnings the proxy itself raised (rows IGNOREd)
+	extraWarnings   []warning         // warnings of the proxy's own steps (rows IGNOREd, INSERT's SELECT)
 
 	// Warnings of the user's statement when the proxy ran statements of its
 	// own after it (COMMIT, checks, ALTER for auto-manage): MySQL's
@@ -1340,6 +1340,16 @@ func (s *Session) generic(x *rewrite.Ctx, st ast.StmtNode, sql string, args []an
 		return nil, err
 	}
 	r, err := s.exec(out, binary)
+	if err != nil && len(res.Tables) == 1 {
+		// Errors about the physical scan name the internal alias.
+		var me *mysql.MyError
+		if errors.As(unwrapMyError(err), &me) && strings.Contains(me.Message, "'_bm_t'") {
+			for name := range res.Tables {
+				me.Message = strings.ReplaceAll(me.Message, "'_bm_t'", "'"+name+"'")
+			}
+			err = me
+		}
+	}
 	if err != nil && isGroupByStrictness(err) && strings.Contains(s.sqlMode, "ONLY_FULL_GROUP_BY") {
 		if plain && s.groupByErrorIsReal(sql, tables) {
 			return nil, err
@@ -1713,7 +1723,7 @@ func boolConst(e ast.ExprNode) (bool, bool) {
 func (s *Session) mergeExtraWarnings(r *mysql.Result) {
 	var vals [][]any
 	for _, w := range s.extraWarnings {
-		vals = append(vals, []any{"Warning", int64(w.Code), w.Message})
+		vals = append(vals, []any{w.level, w.code, w.msg})
 	}
 	if s.pendingWarnings != nil && s.pendingWarnings.Resultset != nil {
 		for _, row := range textRows(s.pendingWarnings) {
@@ -1735,5 +1745,29 @@ func (s *Session) mergeExtraWarnings(r *mysql.Result) {
 	s.pendingWarnings = &mysql.Result{Resultset: rs}
 	if r != nil {
 		r.Warnings += uint16(len(s.extraWarnings))
+	}
+}
+
+type warning struct {
+	level string
+	code  int64
+	msg   string
+}
+
+// collectWarnings keeps the warnings of an intermediate statement (one whose
+// result the client never sees directly) for the client's SHOW WARNINGS.
+func (s *Session) collectWarnings(r *mysql.Result) {
+	if r == nil || r.Warnings == 0 {
+		return
+	}
+	w, err := s.be.Execute("SHOW WARNINGS")
+	if err != nil {
+		return
+	}
+	for i := 0; i < w.RowNumber(); i++ {
+		lv, _ := w.GetString(i, 0)
+		code, _ := w.GetInt(i, 1)
+		msg, _ := w.GetString(i, 2)
+		s.extraWarnings = append(s.extraWarnings, warning{lv, code, msg})
 	}
 }

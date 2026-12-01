@@ -131,6 +131,8 @@ func (s *Session) doExecute(n *ast.ExecuteStmt, sql string) (*mysql.Result, erro
 	if want := rewrite.CountParams(stmts[0]); want != len(args) {
 		return nil, mysql.NewError(1210, "Incorrect arguments to EXECUTE")
 	}
+	// Column names come from the text as prepared (max(a), not MAX(`a`)).
+	rewrite.PreserveFieldNames(stmts[0])
 	// Substitute the values in the parsed statement and run it as a plain
 	// query (text rows, as the client expects from COM_QUERY).
 	if err := rewrite.BindParams(stmts[0], args); err != nil {

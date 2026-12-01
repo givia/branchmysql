@@ -844,6 +844,7 @@ func (s *Session) materializeSelect(x *rewrite.Ctx, n *ast.InsertStmt) error {
 	if err != nil {
 		return err
 	}
+	s.collectWarnings(r)
 	n.Lists = nil
 	for i := 0; i < r.RowNumber(); i++ {
 		var row []ast.ExprNode
@@ -1090,7 +1091,8 @@ func (s *Session) insertRows(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table
 			} else {
 				me = s.uniqueDupError(x, t, row, colIdx)
 			}
-			s.extraWarnings = append(s.extraWarnings, me.(*mysql.MyError))
+			e := me.(*mysql.MyError)
+			s.extraWarnings = append(s.extraWarnings, warning{"Warning", int64(e.Code), e.Message})
 		default:
 			if s.kid(t, conflicts[0]) == s.kid(t, keys[r]) || keys[r] == nil {
 				return nil, dupError(t, conflicts[0])
