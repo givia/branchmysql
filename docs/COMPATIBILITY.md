@@ -70,51 +70,53 @@ test, no Unix socket, no shared files between client and server
 files fail **directly** too; those failures are the environment, not the
 proxy.
 
-Run on the build of this commit's parent (38 files, longest first, 16 parallel stacks):
+Run 13, on the build of this file's commit (38 files, longest first, 16 parallel stacks). In branch mode **every** table a test creates is branched, including tables without a primary key, which get an invisible row id. Earlier runs left those tables unbranched, which made branch mode look closer to direct than it was.
 
-* **direct**: 22 pass; the others fail in our harness for environment reasons (no `mysql-test-run.pl`, see above).
+* **direct**: 22 pass. The others fail in our harness for environment reasons (see above).
 * **pass** (proxy, no branching): the outcome equals direct for 38 of 38 files.
-* **branch** (every table branched, session on a child branch): 8 pass; 9 diverge exactly like direct; 13 run to the end, where the differences were reviewed line by line: `EXPLAIN` output and status counters (the rewritten queries have other plans), `LIMIT` without `ORDER BY` choosing other rows, and the items noted in the table; 8 stop early, at refused or unimplemented features.
+* **branch**: 2 pass and 2 diverge exactly like direct. **8 run to the end**; their remaining differences were reviewed and are listed in the table (mostly `EXPLAIN` output, because the rewritten queries have other plans). **26 stop early**. Of those, 15 stop at a feature the proxy refuses with error 1235 (stored programs naming branched tables, primary-key changes on branched tables, syntax the parser lacks). The rest stop at a wrong error code or a statement accepted that MySQL rejects; each is listed.
+
+What "same divergence as direct" means: the direct run fails too, and the branch run's output differs from the expected result in exactly the same lines. The proxy changed nothing there. Because `mysqltest` stops at the first difference, the file is only covered up to that point in every mode.
 
 | test file | lines | direct | pass | branch |
 |---|---|---|---|---|
-| join | 2156 | pass | pass | runs to the end: `EXPLAIN` (incl. JSON) and status counters differ; one lost warning of an `INSERT … SELECT` source (fixed after this run) |
-| join_nested | 1682 | pass | pass | runs to the end: `EXPLAIN` only |
-| join_outer | 2787 | pass | pass | runs to the end: `EXPLAIN` only |
-| derived | 3483 | FAIL | FAIL | stops where direct stops (a view definer account the harness doesn't create) |
-| with_recursive | 7 | pass | pass | runs to the end: an error names row 2 instead of row 1; status counters |
-| with_non_recursive | 7 | FAIL | FAIL | runs to the end: `SHOW CREATE VIEW` shows `DEFINER=root@%` (the proxy's backend account) where direct shows `root@localhost` |
-| window_functions | 4450 | FAIL | FAIL | runs to the end: `SHOW CREATE VIEW` definer as above; `EXPLAIN` |
-| window_functions_bugs | 1325 | pass | pass | **passes** |
-| group_by | 3686 | FAIL | FAIL | stops at line 2990: `CREATE FUNCTION` (stored programs: parser gap, refused when they name branched tables) |
-| distinct | 990 | FAIL | FAIL | same divergence as direct |
-| having | 1022 | pass | pass | runs to the end: `EXPLAIN` only |
-| union | 2859 | FAIL | FAIL | same divergence as direct |
-| insert | 1077 | FAIL | FAIL | stops at line 539: `INSERT` through a join view (MySQL allows inserting into one table of a join view; not implemented) |
-| insert_select | 351 | pass | pass | runs to the end: status counters only |
-| insert_update | 987 | pass | pass | stops at line 639: a row alias with ON DUPLICATE KEY UPDATE (supported after this run) |
-| update | 780 | pass | pass | stops at line 405: multi-table UPDATE changing a primary key and assigning another table (refused) |
-| delete | 1026 | pass | pass | stops at line 642: a table without a primary key that a foreign key links to a branched one (refused: branched tables need a primary key) |
+| join | 2156 | pass | pass | runs to the end; differences: `EXPLAIN` output and status counters only |
+| join_nested | 1682 | pass | pass | runs to the end; differences: `EXPLAIN` output only |
+| join_outer | 2787 | pass | pass | runs to the end; differences: `EXPLAIN` output only |
+| derived | 3483 | FAIL | FAIL | stops where direct stops (line 120: a definer account the harness does not create) |
+| with_recursive | 7 | pass | pass | line 484: `WITH … DELETE` on a branched table (refused) |
+| with_non_recursive | 7 | FAIL | FAIL | line 187: a CTE named like a view hides the view (MySQL: 1356) — CTE scoping is approximate |
+| window_functions | 4450 | FAIL | FAIL | line 340: `EXECUTE … USING` with a negative window-frame parameter gives 1064 instead of 3586 |
+| window_functions_bugs | 1325 | pass | pass | line 637: the TiDB parser reads `a + INTERVAL(x) SECOND` differently (1064) |
+| group_by | 3686 | FAIL | FAIL | line 853: a query MySQL rejects with 1054 (outer reference in HAVING subquery) is accepted |
+| distinct | 990 | FAIL | FAIL | line 495: `SELECT … INTO @v1, @v2` (parser gap, refused) |
+| having | 1022 | pass | pass | line 736: `CREATE FUNCTION` naming a branched table (stored programs: refused) |
+| union | 2859 | FAIL | FAIL | line 197: a parenthesized query expression form the parser lacks (refused) |
+| insert | 1077 | FAIL | FAIL | line 273: upsert through a join view — 1288 instead of MySQL's 1393 |
+| insert_select | 351 | pass | pass | line 113: assigning a column of the SELECT's table in `ON DUPLICATE KEY UPDATE` — 1052 instead of 1054 |
+| insert_update | 987 | pass | pass | line 665: a row-alias column list naming a column twice — accepted (MySQL: 1060) |
+| update | 780 | pass | pass | line 193: an `ALTER TABLE` operation not supported on branched tables (refused) |
+| delete | 1026 | pass | pass | line 197: `CHECK TABLE` (parser gap, refused) |
 | multi_update | 842 | skip | skip | same divergence as direct |
-| null | 324 | pass | pass | runs to the end: `EXPLAIN` only |
-| func_group | 1540 | pass | pass | runs to the end: `EXPLAIN`; column names of SQL `EXECUTE` and the schema in a 1055 message (both fixed after this run) |
-| case | 396 | pass | pass | **passes** |
-| subquery_all | 11 | FAIL | FAIL | same divergence as direct |
-| limit | 448 | pass | pass | **passes** |
+| null | 324 | pass | pass | runs to the end; differences: `EXPLAIN` output only |
+| func_group | 1540 | pass | pass | line 1443: `CREATE FUNCTION` naming a branched table (refused) |
+| case | 396 | pass | pass | runs to the end; `EXPLAIN`, and an error message naming the internal alias `_bm_t` (fixed after this run) |
+| subquery_all | 11 | FAIL | FAIL | line 445: 1241 instead of 1242 (error order) |
+| limit | 448 | pass | pass | runs to the end; differences: `EXPLAIN` output and notes only |
 | count_distinct | 269 | pass | pass | **passes** |
 | type_decimal | 617 | pass | pass | **passes** |
-| type_datetime | 882 | FAIL | FAIL | same divergence as direct |
-| select_found | 239 | pass | pass | runs to the end: `EXPLAIN`; `LIMIT` without `ORDER BY` returns a different (equally valid) subset |
-| key | 747 | pass | pass | stops at line 314: primary key change on a branched table (refused) |
-| func_str | 2677 | FAIL | FAIL | same divergence as direct |
-| func_math | 1271 | FAIL | FAIL | same divergence as direct |
-| type_varchar | 180 | pass | pass | **passes** |
-| type_enum | 392 | pass | pass | **passes** |
-| type_set | 134 | pass | pass | **passes** |
-| select_all | 4000 | FAIL | FAIL | runs to the end: `EXPLAIN`; `LIMIT` without `ORDER BY`; the 1176 message named the internal alias (fixed after this run) |
-| order_by_all | 3000 | pass | pass | runs to the end: `EXPLAIN`; a stored procedure reads physical rows (stored programs aren't branch-aware) |
-| view | 6439 | FAIL | FAIL | stops at line 291: multi-table UPDATE through a view with computed columns (not implemented) |
-| temp_table | 451 | FAIL | FAIL | same divergence as direct |
+| type_datetime | 882 | FAIL | FAIL | line 14: `CHECK TABLE` (parser gap, refused) |
+| select_found | 239 | pass | pass | runs to the end; `EXPLAIN`, and `LIMIT` without `ORDER BY` returning a different (equally valid) set of rows |
+| key | 747 | pass | pass | line 314: changing a branched table's primary key (refused) |
+| func_str | 2677 | FAIL | FAIL | line 752: a character set introducer the parser lacks (refused) |
+| func_math | 1271 | FAIL | FAIL | line 898: `CREATE TRIGGER` on a branched table (refused) |
+| type_varchar | 180 | pass | pass | line 24: adding a primary key to a branched table (refused; MySQL: 1062) |
+| type_enum | 392 | pass | pass | line 257: adding a primary key to a branched table (refused) |
+| type_set | 134 | pass | pass | runs to the end; one warning names row 2 instead of row 1 |
+| select_all | 4000 | FAIL | FAIL | line 1428: adding a primary key / AUTO_INCREMENT column to a branched table (refused) |
+| order_by_all | 3000 | pass | pass | line 1916: a parenthesized query expression the parser lacks (refused) |
+| view | 6439 | FAIL | FAIL | line 159: `DROP TABLE` of a view — 1235 instead of MySQL's 1051 |
+| temp_table | 451 | FAIL | FAIL | line 193: `DROP TABLE IF EXISTS` under `LOCK TABLES` naming an unlocked table — 1100 (not reproduced yet) |
 | auto_increment | 404 | FAIL | FAIL | same divergence as direct |
 
 ## Bugs these suites found (all fixed)
@@ -141,6 +143,12 @@ In the proxy:
   connection; a prepared `CALL` with several result sets broke the protocol;
 * the handshake reported autocommit off, so PyMySQL's `rollback()` undid
   nothing; `BRANCH CREATE` under `autocommit = 0` was never committed.
+* with every table branched: temporary tables named like branched tables
+  were refused (they now shadow them, as in MySQL), and branching a table
+  next to a same-named temporary table altered the temporary one; upserts
+  with rows colliding inside one statement failed with 1062;
+  `information_schema.STATISTICS` produced invalid SQL for tables without
+  indexes; several error codes (1052, 1066, 1093, 1110, 1175, 1347).
 
 In the go-mysql library (vendored, patches in
 [third_party/go-mysql/BRANCHMYSQL_PATCHES.md](../third_party/go-mysql/BRANCHMYSQL_PATCHES.md)):

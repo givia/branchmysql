@@ -1473,9 +1473,10 @@ func (s *Session) generic(x *rewrite.Ctx, st ast.StmtNode, sql string, args []an
 	if err != nil && len(res.Tables) == 1 {
 		// Errors about the physical scan name the internal alias.
 		var me *mysql.MyError
-		if errors.As(unwrapMyError(err), &me) && strings.Contains(me.Message, "'_bm_t'") {
+		if errors.As(unwrapMyError(err), &me) && strings.Contains(me.Message, "_bm_t") {
 			for name := range res.Tables {
 				me.Message = strings.ReplaceAll(me.Message, "'_bm_t'", "'"+name+"'")
+				me.Message = strings.ReplaceAll(me.Message, "`_bm_t`", "`"+name+"`")
 			}
 			err = me
 		}
