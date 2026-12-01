@@ -570,6 +570,13 @@ func TestUnsupportedIsExplicit(t *testing.T) {
 	_, err = a.ExecContext(ctx, "SELECT id FROM customer USE INDEX (no_such_index)")
 	expectErr(t, err, 1176)
 	expect(t, rows(t, a, "SELECT _rowid, name FROM customer WHERE _rowid = 4"), "4|Dave")
+	// Hex literals as key values.
+	mustExec(t, e.backend, "CREATE TABLE hexkey (b BIGINT UNSIGNED NOT NULL PRIMARY KEY)")
+	mustExec(t, e.conn(t, ""), "BRANCH MANAGE hexkey")
+	mustExec(t, a, "INSERT INTO hexkey VALUES (0x8000000000000000)")
+	expect(t, rows(t, a, "SELECT b FROM hexkey WHERE b = 0x8000000000000000"), "9223372036854775808")
+	_, err = a.ExecContext(ctx, "INSERT INTO hexkey VALUES (9223372036854775808)")
+	expectErr(t, err, 1062)
 	// A literal column is named after its value, as in MySQL.
 	lr, err := a.QueryContext(ctx, "SELECT '0', name FROM customer WHERE id = 4")
 	if err != nil {

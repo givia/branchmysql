@@ -651,6 +651,24 @@ func canonicalKey(v any, k catalog.KeyKind) (string, error) {
 	case []byte:
 		s = string(x)
 	default:
+		// Hex and bit literals (0x80, b'101'): a byte string, which a
+		// numeric column receives as a big-endian integer.
+		if rv := reflect.ValueOf(v); rv.Kind() == reflect.Slice && rv.Type().Elem().Kind() == reflect.Uint8 {
+			b := rv.Bytes()
+			if k == catalog.KeyString {
+				s = string(b)
+				break
+			}
+			if len(b) > 8 {
+				return "", fmt.Errorf("unsupported")
+			}
+			var u uint64
+			for _, c := range b {
+				u = u<<8 | uint64(c)
+			}
+			s = strconv.FormatUint(u, 10)
+			break
+		}
 		if st, ok := v.(fmt.Stringer); ok {
 			s = st.String()
 		} else {
@@ -902,6 +920,9 @@ func (s *Session) insertRows(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table
 				return nil, mysql.NewError(1048, fmt.Sprintf("Column '%s' cannot be null", p))
 			}
 			cs, err := canonicalKey(v, t.PKKind[i])
+			if errors.Is(err, strconv.ErrRange) {
+				return nil, mysql.NewError(1264, fmt.Sprintf("Out of range value for column '%s' at row 1", p))
+			}
 			if err != nil {
 				return nil, rewrite.Unsupported(fmt.Sprintf("primary key value %v for column '%s'", v, p))
 			}
