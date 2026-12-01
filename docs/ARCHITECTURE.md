@@ -27,12 +27,13 @@ application ──MySQL protocol──▶ BranchMySQL ──MySQL protocol──
 
 ## 2. Data model
 
-Every managed table keeps its columns and gains three:
+Every managed table keeps its columns and gains four:
 
 ```sql
-branch_id  BIGINT  NOT NULL,
-revision   BIGINT  NOT NULL,
-is_deleted BOOLEAN NOT NULL,
+branch_id     BIGINT  NOT NULL,
+revision      BIGINT  NOT NULL,
+is_deleted    BOOLEAN NOT NULL,
+superseded_at BIGINT  NOT NULL DEFAULT 0,   -- revision of the next version in the branch
 PRIMARY KEY (branch_id, <logical pk...>, revision DESC),
 KEY <each secondary index> (branch_id, <index cols...>, <pk...>, revision DESC),  -- UNIQUE ones become plain
 KEY _bm_rev (branch_id, revision)           -- publication and per-branch history
@@ -47,6 +48,15 @@ physical tables; no per-branch tables exist.
 version of a key, and with ascending order MySQL's antijoin read versions
 oldest first, which made `NOT EXISTS` quadratic in a key's history. This was
 measured (see BENCHMARKS.md), not assumed.
+
+`superseded_at` is set when a commit publishes revision *R*: the versions of
+the written keys in the same branch get `superseded_at = R`. A version whose
+`superseded_at` lies within what a reader may see of that branch (any
+non-zero value for the branch head, `≤ bound` for an ancestor or a snapshot)
+can't be the visible one, so every read plan filters it out before probing
+for newer versions. `0` means "not known to be superseded", which is always
+safe: tables branched by older versions get the column added instantly and
+are marked from then on.
 
 Global metadata tables:
 
@@ -313,8 +323,8 @@ deletes records no transaction holds (`SKIP LOCKED`) every minute.
 10. **Full scans** with `latest`/`notexists` cost (1 + depth) index reads per
     physical version. `window` is cheaper for those. A planner choosing per
     query is future work.
-11. **Visibility cost grows with history for non-PK predicates**: every
-    version matching the predicate is a candidate. A `superseded_at` column
-    maintained at publication (valid-time interval) would let live own-branch
-    reads skip superseded versions entirely. This is the main performance
-    follow-up.
+11. **Visibility cost with long histories.** `superseded_at` lets every plan
+    skip superseded versions without probing (history-100k hot key: 502 →
+    88 ms), but those versions are still read from the index; an index led
+    by `superseded_at` would avoid reading them at all, at the cost of
+    rewriting every secondary index.

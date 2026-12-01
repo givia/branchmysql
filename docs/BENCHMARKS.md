@@ -94,7 +94,24 @@ physical rows exist. Costs follow the physical row count, as above.
    (history-10k: 50M reads, 5.4 s; modified-0: 511k reads where similar
    scenarios need 12k), depending on optimizer statistics. It stays a comparison
    plan only.
-4. **Unresolved: the general plans grow with a hot key's history.** Range or
-   non-PK queries that touch a row with millions of versions pay for all of
-   them. The planned fix is a `superseded_at` revision set at publication, so
-   live reads skip superseded versions (ARCHITECTURE.md §8, item 11).
+4. **The general plans grew with a hot key's history.** Range or non-PK
+   queries that touch a row with many versions probed every version. Fixed
+   with `superseded_at` (below): superseded versions are filtered before any
+   probe. They are still read from the index, so the cost stays linear, with
+   a much smaller constant.
+
+## `superseded_at` (history scenarios, before → after)
+
+Measured with `go run ./bench -only history` (full table:
+`bench/results/history-superseded.md`); median ms / rows read.
+
+| scenario | query | latest | notexists | window |
+|---|---|---|---|---|
+| history-10k | pk-hot | 42.6 → 8.5 ms (80k → 40k) | 5365 → 18.5 ms (50M → 82k) | 37.0 → 7.9 ms |
+| history-100k | pk-hot | 502 → 88 ms (904k → 504k) | timeout → 143 ms | 495 → 83 ms |
+| history-100k | selective-idx | 0.44 → 0.45 ms | 0.30 → 0.34 ms | 1046 → 302 ms |
+| history-100k | count-all | 770 → 370 ms | 666 → 363 ms | 644 → 267 ms |
+
+Point lookups (`latest+point`) were already independent of history and are
+unchanged. Publication pays one extra `UPDATE … JOIN` per written table per
+commit (an index range on `(branch_id, revision)` plus a PK lookup per key).

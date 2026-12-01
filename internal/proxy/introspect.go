@@ -300,7 +300,7 @@ func (s *Session) infoSchema(table string) string {
 		quoted = append(quoted, catalog.QuoteString(n, s.noBackslash))
 	}
 	in := strings.Join(quoted, ", ")
-	meta := fmt.Sprintf("'%s', '%s', '%s'", catalog.ColBranch, catalog.ColRevision, catalog.ColDeleted)
+	meta := fmt.Sprintf("'%s', '%s', '%s', '%s'", catalog.ColBranch, catalog.ColRevision, catalog.ColDeleted, catalog.ColSuperseded)
 	lit := func(v string) string { return catalog.QuoteString(v, s.noBackslash) }
 	switch table {
 	case "columns":

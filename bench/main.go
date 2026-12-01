@@ -195,6 +195,11 @@ func setup(cfg *mysql.Config, sc scenario) (string, int) {
 				sc.Rows-1000, branch, branch, sc.History, sc.Modified, sc.Rows-1000, sc.Rows)
 		}
 		exec(`UPDATE _bm_branches SET head_revision = (SELECT IFNULL(MAX(revision), 0) FROM customer WHERE branch_id = ?) WHERE id = ?`, branch, branch)
+		// What publication would have recorded: each version's successor
+		// in the branch (superseded_at).
+		exec(`UPDATE customer c JOIN (SELECT id, revision, LEAD(revision) OVER (PARTITION BY id ORDER BY revision) AS nx
+				FROM customer WHERE branch_id = ?) s ON c.branch_id = ? AND c.id = s.id AND c.revision = s.revision
+			SET c.superseded_at = s.nx WHERE s.nx IS NOT NULL`, branch, branch)
 	}
 	addHistory(1)
 	parent := "integration"

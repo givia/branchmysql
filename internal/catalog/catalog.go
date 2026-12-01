@@ -19,6 +19,10 @@ const (
 	ColBranch   = "branch_id"
 	ColRevision = "revision"
 	ColDeleted  = "is_deleted"
+	// ColSuperseded holds the revision of the next version of the same key
+	// in the same branch (0: none yet). Set at publication; reads use it to
+	// skip versions that can't be visible without probing for newer ones.
+	ColSuperseded = "superseded_at"
 
 	// Internal names used by generated SQL; application columns must not use
 	// the _bm_ prefix.
@@ -43,7 +47,7 @@ const (
 // IsMetaColumn reports whether name is a column the application must not see.
 func IsMetaColumn(name string) bool {
 	l := strings.ToLower(name)
-	return l == ColBranch || l == ColRevision || l == ColDeleted || strings.HasPrefix(l, ReservedPrefix)
+	return l == ColBranch || l == ColRevision || l == ColDeleted || l == ColSuperseded || strings.HasPrefix(l, ReservedPrefix)
 }
 
 // KeyKind is the comparison domain of a logical primary key column.
@@ -72,6 +76,8 @@ type Table struct {
 	// PKCollation is each PK column's collation ("" for numeric and binary
 	// columns): string keys equal under it are the same logical row.
 	PKCollation []string
+	// HasSuperseded: the table has the superseded_at column.
+	HasSuperseded bool
 	// Uniques are the table's logical UNIQUE keys. Physically they are plain
 	// indexes (several versions of a row share the value); the proxy enforces
 	// uniqueness among the rows visible in each branch.
@@ -440,7 +446,35 @@ func (c *Catalog) Bootstrap(conn *client.Conn) error {
 			return err
 		}
 	}
-	return c.Load(conn)
+	if err := c.Load(conn); err != nil {
+		return err
+	}
+	// Tables branched by an older version lack superseded_at. 0 means "not
+	// known to be superseded", which is always safe, so adding the column
+	// (instantly) is enough; versions published from now on are marked.
+	added := false
+	for _, t := range c.allTables() {
+		if !t.HasSuperseded {
+			if _, err := conn.Execute(fmt.Sprintf("ALTER TABLE %s.%s ADD COLUMN %s BIGINT NOT NULL DEFAULT 0, ALGORITHM=INSTANT",
+				QuoteIdent(c.DB), QuoteIdent(t.Name), QuoteIdent(ColSuperseded))); err == nil {
+				added = true
+			}
+		}
+	}
+	if added {
+		return c.Load(conn)
+	}
+	return nil
+}
+
+func (c *Catalog) allTables() []*Table {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	var out []*Table
+	for _, t := range c.tables {
+		out = append(out, t)
+	}
+	return out
 }
 
 // changed records a catalog change for other proxy processes (they poll the
@@ -731,6 +765,9 @@ func describeManaged(conn *client.Conn, db, name string, pk []string, uniques []
 	types := map[string]colInfo{}
 	for _, c := range cols {
 		types[strings.ToLower(c.name)] = c
+		if strings.EqualFold(c.name, ColSuperseded) {
+			t.HasSuperseded = true
+		}
 		if IsMetaColumn(c.name) {
 			continue
 		}
@@ -1044,6 +1081,7 @@ func (c *Catalog) ManageTable(conn *client.Conn, name string) error {
 		fmt.Sprintf("ADD COLUMN %s BIGINT NOT NULL DEFAULT 1", QuoteIdent(ColBranch)),
 		fmt.Sprintf("ADD COLUMN %s BIGINT NOT NULL DEFAULT 0", QuoteIdent(ColRevision)),
 		fmt.Sprintf("ADD COLUMN %s BOOLEAN NOT NULL DEFAULT FALSE", QuoteIdent(ColDeleted)),
+		fmt.Sprintf("ADD COLUMN %s BIGINT NOT NULL DEFAULT 0", QuoteIdent(ColSuperseded)),
 		"DROP PRIMARY KEY",
 		// revision DESC: the newest version of a key comes first in index
 		// order, which is what every visibility probe looks for.

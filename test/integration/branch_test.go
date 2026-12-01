@@ -2057,3 +2057,34 @@ func TestCaseInsensitiveKeys(t *testing.T) {
 	expect(t, rows(t, a, "SELECT c, v FROM code ORDER BY v"), "Éte|2", "abd|11")
 	expect(t, rows(t, integ, "SELECT c, v FROM code ORDER BY v"), "abc|1", "Éte|2")
 }
+
+func TestSupersededMarking(t *testing.T) {
+	e := newEnv(t, "bm_sup", defaultOpts(), shopSchema, "customer", "orders")
+	integ := e.conn(t, "")
+	mustExec(t, integ, "BRANCH CREATE A")
+	a := e.conn(t, "A")
+	for _, c := range []string{"X", "Y", "Z"} {
+		mustExec(t, a, "UPDATE customer SET city = '"+c+"' WHERE id = 1")
+	}
+	mustExec(t, a, "DELETE FROM customer WHERE id = 2")
+	// Each version records its successor's revision in the branch.
+	expect(t, rows(t, e.backend, "SELECT city, revision, superseded_at FROM customer WHERE id = 1 AND branch_id <> 1 ORDER BY revision"),
+		"X|1|2", "Y|2|3", "Z|3|0")
+	expect(t, rows(t, e.backend, "SELECT superseded_at FROM customer WHERE id = 1 AND branch_id = 1"), "0")
+	// Reads at every revision, through every plan, still see the right version.
+	for _, st := range []string{"latest POINT OFF", "notexists", "window", "latest"} {
+		mustExec(t, a, "BRANCH STRATEGY "+st)
+		for rev, want := range map[int]string{1: "X", 2: "Y", 3: "Z", 4: "Z"} {
+			mustExec(t, a, fmt.Sprintf("BRANCH USE A AT %d", rev))
+			expect(t, rows(t, a, "SELECT city FROM customer WHERE id IN (1, 3) AND city <> 'Utrecht'"), want)
+		}
+		mustExec(t, a, "BRANCH USE A")
+		expect(t, rows(t, a, "SELECT COUNT(*) FROM customer WHERE id IN (1, 2)"), "1")
+	}
+	// A branch forked before the later versions sees the version of its fork.
+	mustExec(t, integ, "BRANCH CREATE B FROM A")
+	mustExec(t, a, "UPDATE customer SET city = 'W' WHERE id = 1")
+	b := e.conn(t, "B")
+	mustExec(t, b, "BRANCH STRATEGY latest POINT OFF")
+	expect(t, rows(t, b, "SELECT city FROM customer WHERE id = 1 OR city = 'Z'"), "Z")
+}

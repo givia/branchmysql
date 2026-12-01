@@ -1491,6 +1491,20 @@ func (s *Session) publish() error {
 			catalog.QuoteIdent(catalog.ColBranch), b, catalog.QuoteIdent(catalog.ColRevision), s.txTemp)); err != nil {
 			return err
 		}
+		if t.HasSuperseded {
+			// The versions this revision replaces in the branch.
+			q := catalog.QuoteIdent
+			var on []string
+			for _, p := range t.PK {
+				on = append(on, fmt.Sprintf("`_bm_n`.%s = `_bm_o`.%s", q(p), q(p)))
+			}
+			if _, err := s.be.Execute(fmt.Sprintf("UPDATE %s AS `_bm_o` JOIN %s AS `_bm_n` ON `_bm_n`.%s = %d AND `_bm_n`.%s = %d AND %s "+
+				"SET `_bm_o`.%s = %d WHERE `_bm_o`.%s = %d AND `_bm_o`.%s < %d AND `_bm_o`.%s = 0",
+				q(t.Name), q(t.Name), q(catalog.ColBranch), b, q(catalog.ColRevision), rev, strings.Join(on, " AND "),
+				q(catalog.ColSuperseded), rev, q(catalog.ColBranch), b, q(catalog.ColRevision), rev, q(catalog.ColSuperseded))); err != nil {
+				return err
+			}
+		}
 	}
 	s.logf("published revision %d of branch %s", rev, s.branch.Name)
 	return nil

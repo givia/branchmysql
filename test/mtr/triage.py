@@ -14,6 +14,7 @@ where it stopped and why, in categories:
   environment  connection over a Unix socket, missing privileges, files...
   result-diff  query output differs: NEEDS REVIEW (possible bug)
   error-N      an unexpected MySQL error N
+  same as direct  the branch run diverged exactly like the direct run
 """
 import os
 import re
@@ -55,6 +56,14 @@ def classify(log):
     return at, "result-diff", diff[0][:90]
 
 
+def same_as_direct(log, direct):
+    """The same divergence as the direct run (environment, server
+    configuration): nothing the proxy changed."""
+    def norm(x):
+        return [l for l in x.splitlines() if not l.startswith(("---", "+++", "Warnings from")) and "[::1]:" not in l]
+    return bool(direct) and norm(log) == norm(direct)
+
+
 # Authoritative outcomes (mysqltest exit codes) recorded by run.sh.
 outcomes = {}
 for l in open(os.path.join(root, "summary.md")):
@@ -82,6 +91,8 @@ for t in tests:
     st = outcomes.get(t, {m: "-" for m in modes})
     if st["branch"] == "pass":
         at, cat, detail = None, "-", ""
+    elif same_as_direct(res["branch"], res["direct"]):
+        at, cat, detail = None, "same as direct", ""
     else:
         at, cat, detail = classify(res["branch"])
     pcat = ""

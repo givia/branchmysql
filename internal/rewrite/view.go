@@ -86,6 +86,27 @@ func levelFilter(alias string, l catalog.Level) string {
 	return fmt.Sprintf("(%s.%s = %d AND %s)", alias, q(catalog.ColBranch), l.Branch, revBound(alias, l))
 }
 
+// live is a cheap pre-filter for candidates of level l: a version superseded
+// within what l may see is never the visible one. "" when unknown.
+func (v *View) live(alias string, l catalog.Level) string {
+	if !v.Table.HasSuperseded {
+		return ""
+	}
+	sup := alias + "." + q(catalog.ColSuperseded)
+	if l.Bound == catalog.Unbounded {
+		return fmt.Sprintf(" AND %s = 0", sup)
+	}
+	return fmt.Sprintf(" AND (%s = 0 OR %s > %d)", sup, sup, l.Bound)
+}
+
+// levelFilterLive is levelFilter plus the live pre-filter.
+func (v *View) levelFilterLive(alias string, l catalog.Level) string {
+	if v.live(alias, l) == "" {
+		return levelFilter(alias, l)
+	}
+	return "(" + levelFilter(alias, l) + v.live(alias, l) + ")"
+}
+
 // SQL renders the view as a SELECT statement.
 func (v *View) SQL(opts Options) string {
 	if v.Point != nil && opts.PointLookups {
@@ -133,8 +154,8 @@ func (v *View) latestSQL() string {
 		// ORDER BY the whole index prefix: MySQL then reads the PK in index
 		// order and stops after one row; ORDER BY revision alone makes it
 		// sort all versions of the key (measured, see docs/BENCHMARKS.md).
-		fmt.Fprintf(&d, "(`_bm_t`.%s = %d%s AND `_bm_t`.%s = (SELECT `_bm_n`.%s FROM %s AS `_bm_n` WHERE `_bm_n`.%s = %d AND %s%s ORDER BY %s LIMIT 1)",
-			br, l.Branch, bound("`_bm_t`", l), rev, rev, q(t.Name), br, l.Branch, v.pkMatch("`_bm_n`", "`_bm_t`"), bound("`_bm_n`", l), v.indexOrder("`_bm_n`"))
+		fmt.Fprintf(&d, "(`_bm_t`.%s = %d%s%s AND `_bm_t`.%s = (SELECT `_bm_n`.%s FROM %s AS `_bm_n` WHERE `_bm_n`.%s = %d AND %s%s ORDER BY %s LIMIT 1)",
+			br, l.Branch, bound("`_bm_t`", l), v.live("`_bm_t`", l), rev, rev, q(t.Name), br, l.Branch, v.pkMatch("`_bm_n`", "`_bm_t`"), bound("`_bm_n`", l), v.indexOrder("`_bm_n`"))
 		for _, near := range v.Chain[:i] {
 			fmt.Fprintf(&d, " AND NOT EXISTS (SELECT 1 FROM %s AS `_bm_x` WHERE `_bm_x`.%s = %d AND %s%s)",
 				q(t.Name), br, near.Branch, v.pkMatch("`_bm_x`", "`_bm_t`"), bound("`_bm_x`", near))
@@ -161,7 +182,7 @@ func (v *View) notExistsSQL() string {
 		if i > 0 {
 			b.WriteString(" OR ")
 		}
-		b.WriteString(levelFilter("`_bm_t`", l))
+		b.WriteString(v.levelFilterLive("`_bm_t`", l))
 	}
 	b.WriteString(")")
 	// For a candidate at level i, a better version is (a) any version at a
@@ -206,7 +227,7 @@ func (v *View) windowSQL() string {
 	prio.WriteString(" END")
 	var filter []string
 	for _, l := range v.Chain {
-		filter = append(filter, levelFilter("`_bm_t`", l))
+		filter = append(filter, v.levelFilterLive("`_bm_t`", l))
 	}
 	inner := fmt.Sprintf("SELECT `_bm_t`.*, ROW_NUMBER() OVER (PARTITION BY %s ORDER BY %s, `_bm_t`.%s DESC) AS `_bm_rn` FROM %s AS `_bm_t` WHERE %s",
 		strings.Join(pk, ", "), prio.String(), q(catalog.ColRevision), q(t.Name), strings.Join(filter, " OR "))
