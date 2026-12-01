@@ -422,6 +422,9 @@ func (s *Session) doUpdate(x *rewrite.Ctx, n *ast.UpdateStmt, sql string, args [
 		return nil, rewrite.Unsupported("WITH ... UPDATE on branched tables")
 	}
 	alias := aliasOf(ts, tn)
+	if err := s.safeUpdate(t, n.Where, n.Limit); err != nil {
+		return nil, err
+	}
 	nodes := []ast.Node{n.Where}
 	for _, a := range n.List {
 		nodes = append(nodes, a.Expr)
@@ -501,6 +504,9 @@ func (s *Session) doDelete(x *rewrite.Ctx, n *ast.DeleteStmt, sql string, args [
 		return nil, rewrite.Unsupported("WITH ... DELETE on branched tables")
 	}
 	alias := aliasOf(ts, tn)
+	if err := s.safeUpdate(t, n.Where, n.Limit); err != nil {
+		return nil, err
+	}
 	if err := selfReference(t, alias, n.Where); err != nil {
 		return nil, err
 	}
@@ -707,10 +713,15 @@ func (s *Session) doInsert(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table) 
 	if len(n.PartitionNames) > 0 {
 		return nil, rewrite.Unsupported("PARTITION selection on branched tables")
 	}
+	seenCol := map[string]bool{}
 	for _, c := range n.Columns {
 		if catalog.IsMetaColumn(c.Name.O) {
 			return nil, mysql.NewError(mysql.ER_BAD_FIELD_ERROR, fmt.Sprintf("Unknown column '%s' in 'field list'", c.Name.O))
 		}
+		if seenCol[c.Name.L] {
+			return nil, mysql.NewError(1110, fmt.Sprintf("Column '%s' specified twice", c.Name.O))
+		}
+		seenCol[c.Name.L] = true
 	}
 	for _, a := range n.OnDuplicate {
 		if catalog.IsMetaColumn(a.Column.Name.O) {
@@ -996,6 +1007,12 @@ func (s *Session) insertRows(x *rewrite.Ctx, n *ast.InsertStmt, t *catalog.Table
 			return nil, err
 		}
 		keys[r] = k
+	}
+	// An upsert whose rows collide with each other: MySQL applies the rows
+	// one by one (a later row updates the row an earlier one inserted), so
+	// run it that way.
+	if upsert && len(n.Lists) > 1 && s.rowsCollide(t, n, keys, colIdx) {
+		return s.upsertMovingKeys(x, n, t)
 	}
 
 	// 2. what each row conflicts with: its key, then each UNIQUE key in order
@@ -2664,4 +2681,73 @@ func (s *Session) warmWeights(t *catalog.Table, keys []key) error {
 		}
 	}
 	return nil
+}
+
+// rowsCollide: two rows of one INSERT share a primary key or a UNIQUE value.
+func (s *Session) rowsCollide(t *catalog.Table, n *ast.InsertStmt, keys []key, colIdx func(string) int) bool {
+	seen := map[string]bool{}
+	for _, k := range keys {
+		if k == nil {
+			continue
+		}
+		id := s.kid(t, k)
+		if seen[id] {
+			return true
+		}
+		seen[id] = true
+	}
+	for _, u := range t.Uniques {
+		vals := map[string]bool{}
+		for _, row := range n.Lists {
+			var parts []string
+			ok := true
+			for _, c := range u.Cols {
+				i := colIdx(c)
+				if i < 0 {
+					ok = false
+					break
+				}
+				v, isConst := rewrite.ConstValue(row[i])
+				if !isConst || v == nil {
+					ok = false
+					break
+				}
+				parts = append(parts, strings.ToLower(strings.TrimRight(fmt.Sprint(v), " ")))
+			}
+			if !ok {
+				continue
+			}
+			id := strings.Join(parts, "\x00")
+			if vals[id] {
+				return true
+			}
+			vals[id] = true
+		}
+	}
+	return false
+}
+
+// safeUpdate: with sql_safe_updates, MySQL refuses single-table UPDATE and
+// DELETE that have neither a WHERE using a key column nor a LIMIT (1175).
+func (s *Session) safeUpdate(t *catalog.Table, where ast.ExprNode, limit *ast.Limit) error {
+	if !s.safeUpdates || limit != nil {
+		return nil
+	}
+	if where != nil {
+		keyed := false
+		where.Accept(&colVisitor{fn: func(c *ast.ColumnName) {
+			if t.PKIndex(c.Name.O) >= 0 {
+				keyed = true
+			}
+			for _, d := range t.IndexDefs {
+				if len(d) > 0 && strings.EqualFold(strings.SplitN(d[0], "(", 2)[0], c.Name.O) {
+					keyed = true
+				}
+			}
+		}})
+		if keyed {
+			return nil
+		}
+	}
+	return mysql.NewError(1175, "You are using safe update mode and you tried to update a table without a WHERE that uses a KEY column. ")
 }

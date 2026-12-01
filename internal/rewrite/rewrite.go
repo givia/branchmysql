@@ -38,6 +38,14 @@ type Ctx struct {
 	// InfoSchema, when set, returns a replacement SELECT for an
 	// information_schema table (lower-case name), or "" to leave it.
 	InfoSchema func(table string) string
+
+	// Shadowed holds the session's temporary tables ("db.name", lower
+	// case): they hide branched tables and views of the same name.
+	Shadowed map[string]bool
+}
+
+func (x *Ctx) shadowed(schema, name string) bool {
+	return x.Shadowed[strings.ToLower(schema+"."+name)]
 }
 
 // Unsupported builds the error returned for SQL the PoC refuses to run.
@@ -51,7 +59,7 @@ func (x *Ctx) LogicalView(tn *ast.TableName) *catalog.View {
 	if schema == "" {
 		schema = x.CurrentDB
 	}
-	if schema != x.Cat.DB {
+	if schema != x.Cat.DB || x.shadowed(schema, tn.Name.O) {
 		return nil
 	}
 	return x.Cat.View(tn.Name.O)
@@ -86,7 +94,7 @@ func (x *Ctx) ManagedTable(tn *ast.TableName) *catalog.Table {
 	if schema == "" {
 		schema = x.CurrentDB
 	}
-	if schema != x.Cat.DB {
+	if schema != x.Cat.DB || x.shadowed(schema, tn.Name.O) {
 		return nil
 	}
 	return x.Cat.Table(tn.Name.O)
@@ -138,8 +146,32 @@ func (x *Ctx) Rewrite(n ast.Node, skip ...*ast.TableSource) (*Result, error) {
 	if v.err != nil {
 		return nil, v.err
 	}
+	if v.res.Changed {
+		n.Accept(&parenUnwrapper{})
+	}
 	return v.res, nil
 }
+
+// parenUnwrapper drops the parentheses of a single parenthesized table in a
+// join, "a LEFT JOIN (b) ON ...": once b is a derived table, MySQL does not
+// accept "((SELECT ...) AS b)" there.
+type parenUnwrapper struct{}
+
+func (parenUnwrapper) Enter(n ast.Node) (ast.Node, bool) {
+	if j, ok := n.(*ast.Join); ok {
+		for _, side := range []*ast.ResultSetNode{&j.Left, &j.Right} {
+			if inner, ok := (*side).(*ast.Join); ok && inner != nil && inner.Right == nil && inner.Left != nil {
+				if ts, ok := inner.Left.(*ast.TableSource); ok {
+					if _, derived := ts.Source.(*ast.SelectStmt); derived {
+						*side = ts
+					}
+				}
+			}
+		}
+	}
+	return n, false
+}
+func (parenUnwrapper) Leave(n ast.Node) (ast.Node, bool) { return n, true }
 
 type visitor struct {
 	depth  int

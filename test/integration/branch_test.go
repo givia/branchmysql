@@ -587,6 +587,22 @@ func TestUnsupportedIsExplicit(t *testing.T) {
 	expect(t, rows(t, a, "SELECT b FROM hexkey WHERE b = 0x8000000000000000"), "9223372036854775808")
 	_, err = a.ExecContext(ctx, "INSERT INTO hexkey VALUES (9223372036854775808)")
 	expectErr(t, err, 1062)
+	// A parenthesized table in a join.
+	expect(t, rows(t, a, "SELECT c.id, o.id FROM customer c LEFT JOIN (orders o) ON o.customer_id = c.id WHERE c.id = 3"), "3|12")
+	// Invalid SQL naming a branched table is MySQL's syntax error, not a refusal.
+	_, err = a.ExecContext(ctx, "SELECT name FROM customer GROUP BY city HAVING city 10")
+	expectErr(t, err, 1064)
+	_, err = a.ExecContext(ctx, "INSERT INTO customer (name, name) VALUES ('x', 'y')")
+	expectErr(t, err, 1110)
+	// sql_safe_updates.
+	mustExec(t, a, "SET sql_safe_updates = 1")
+	_, err = a.ExecContext(ctx, "DELETE FROM customer")
+	expectErr(t, err, 1175)
+	_, err = a.ExecContext(ctx, "UPDATE customer SET name = name WHERE name = 'x'")
+	expectErr(t, err, 1175)
+	mustExec(t, a, "UPDATE customer SET name = name WHERE id = 1")
+	mustExec(t, a, "UPDATE customer SET name = name LIMIT 1")
+	mustExec(t, a, "SET sql_safe_updates = 0")
 	// A literal column is named after its value, as in MySQL.
 	lr, err := a.QueryContext(ctx, "SELECT '0', name FROM customer WHERE id = 4")
 	if err != nil {
@@ -984,6 +1000,9 @@ func TestUpserts(t *testing.T) {
 	affected("INSERT IGNORE INTO account (id, email) VALUES (1, 'other'), (50, 'new@x.com'), (51, 'fresh@x.com')", 1)
 	expect(t, rows(t, a, "SHOW WARNINGS"), "Warning|1062|Duplicate entry '1' for key 'account.PRIMARY'",
 		"Warning|1062|Duplicate entry 'new@x.com' for key 'account.email_uq'")
+	// Rows of one upsert colliding with each other apply one after another.
+	affected("INSERT INTO account (id, email, visits) VALUES (180, 'dup@x.com', 1), (181, 'dup@x.com', 1) ON DUPLICATE KEY UPDATE visits = visits + 10", 3)
+	expect(t, rows(t, a, "SELECT id, visits FROM account WHERE email = 'dup@x.com'"), "180|11")
 	// MySQL 8.0.19 row aliases.
 	mustExec(t, a, "INSERT INTO account (id, email, visits) VALUES (50, 'new@x.com', 4) AS new ON DUPLICATE KEY UPDATE visits = new.visits + 1")
 	expect(t, rows(t, a, "SELECT visits FROM account WHERE email = 'new@x.com'"), "5")
@@ -2178,4 +2197,24 @@ func TestTablesWithoutPrimaryKey(t *testing.T) {
 	// Like MySQL's invisible columns, the row id can be named explicitly.
 	expect(t, rows(t, a, "SELECT COUNT(DISTINCT _bm_rowid) FROM log"), "3")
 	_ = ctx
+}
+
+func TestTemporaryTablesShadow(t *testing.T) {
+	e := newEnv(t, "bm_tmp", defaultOpts(), shopSchema, "customer", "orders")
+	integ := e.conn(t, "")
+	mustExec(t, integ, "BRANCH CREATE A")
+	a := e.conn(t, "A")
+	mustExec(t, a, "UPDATE customer SET city = 'A' WHERE id = 1")
+	// A temporary table named like a branched table hides it, as in MySQL.
+	mustExec(t, a, "CREATE TEMPORARY TABLE customer (id INT, note VARCHAR(10))")
+	mustExec(t, a, "INSERT INTO customer VALUES (1, 'tmp')")
+	expect(t, rows(t, a, "SELECT id, note FROM customer"), "1|tmp")
+	mustExec(t, a, "ALTER TABLE customer ADD COLUMN x INT")
+	mustExec(t, a, "DROP TABLE customer")
+	expect(t, rows(t, a, "SELECT city FROM customer WHERE id = 1"), "A")
+	// CREATE TEMPORARY TABLE ... AS SELECT reads through the branch.
+	mustExec(t, a, "CREATE TEMPORARY TABLE snap AS SELECT id, city FROM customer WHERE id = 1")
+	expect(t, rows(t, a, "SELECT city FROM snap"), "A")
+	mustExec(t, a, "DROP TEMPORARY TABLE snap")
+	expect(t, rows(t, integ, "SELECT city FROM customer WHERE id = 1"), "Amsterdam")
 }

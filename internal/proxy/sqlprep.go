@@ -138,8 +138,16 @@ func (s *Session) doExecute(n *ast.ExecuteStmt, sql string) (*mysql.Result, erro
 	if err := rewrite.BindParams(stmts[0], args); err != nil {
 		return nil, err
 	}
-	text, err := s.ctx().Restore(stmts[0])
-	if err != nil {
+	var text string
+	if ex, ok := stmts[0].(*ast.ExplainStmt); ok {
+		// Restoring an ExplainStmt adds TiDB's FORMAT = 'row': keep the
+		// prepared text's own EXPLAIN prefix.
+		inner, err := s.ctx().Restore(ex.Stmt)
+		if err != nil {
+			return nil, err
+		}
+		text = explainPrefix.FindString(p.text) + inner
+	} else if text, err = s.ctx().Restore(stmts[0]); err != nil {
 		return nil, err
 	}
 	return s.handle0(text, nil, false)
@@ -185,6 +193,12 @@ func (s *Session) doCreateLike(x *rewrite.Ctx, n *ast.CreateTableStmt, src *cata
 		return nil, err
 	}
 	s.captureWarnings(res)
+	if n.TemporaryKeyword != ast.TemporaryNone {
+		if s.tempTables == nil {
+			s.tempTables = map[string]bool{}
+		}
+		s.tempTables[s.tempKey(n.Table)] = true
+	}
 	if s.p.cfg.AutoManage && n.TemporaryKeyword == ast.TemporaryNone && (n.Table.Schema.O == "" || n.Table.Schema.O == s.p.cat.DB) {
 		if err := s.p.cat.ManageTables(s.be, []string{n.Table.Name.O}); err != nil {
 			s.logf("auto-manage %s: not branched: %v", n.Table.Name.O, err)

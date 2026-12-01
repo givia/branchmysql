@@ -55,6 +55,7 @@ type Session struct {
 	sqlPrep      map[string]*sqlPrepared
 	sqlMode      string // session sql_mode as text
 	fkChecks     bool   // @@foreign_key_checks
+	safeUpdates  bool   // @@sql_safe_updates
 
 	// Isolation as the application set it. The backend transaction always
 	// runs at READ COMMITTED (the proxy's own reads need the latest committed
@@ -71,6 +72,7 @@ type Session struct {
 	ignoreErrs      bool              // running UPDATE/DELETE IGNORE
 	tableLocks      map[string]string // LOCK TABLES in effect: table -> READ/WRITE
 	weights         map[string]string // collation weights of string key values
+	tempTables      map[string]bool   // the session's temporary tables ("db.name", lower case)
 	extraWarnings   []warning         // warnings of the proxy's own steps (rows IGNOREd, INSERT's SELECT)
 
 	// Warnings of the user's statement when the proxy ran statements of its
@@ -220,10 +222,12 @@ func (s *Session) setBranch(b *catalog.Branch, asOf int64) error {
 }
 
 func (s *Session) refreshSQLMode() error {
-	r, err := s.be.Execute("SELECT @@SESSION.sql_mode, @@SESSION.wait_timeout, @@SESSION.foreign_key_checks, @@SESSION.innodb_lock_wait_timeout")
+	r, err := s.be.Execute("SELECT @@SESSION.sql_mode, @@SESSION.wait_timeout, @@SESSION.foreign_key_checks, @@SESSION.innodb_lock_wait_timeout, @@SESSION.sql_safe_updates")
 	if err != nil {
 		return err
 	}
+	su, _ := r.GetInt(0, 4)
+	s.safeUpdates = su != 0
 	s.lockWaitTimeout, _ = r.GetInt(0, 3)
 	fkc, _ := r.GetInt(0, 2)
 	s.fkChecks = fkc != 0
@@ -249,7 +253,7 @@ func (s *Session) refreshSQLMode() error {
 }
 
 func (s *Session) ctx() *rewrite.Ctx {
-	return &rewrite.Ctx{Cat: s.p.cat, CurrentDB: s.db, Chain: s.chain, Opts: s.opts, Parser: s.parser, NoBackslash: s.noBackslash, InfoSchema: s.infoSchema}
+	return &rewrite.Ctx{Cat: s.p.cat, CurrentDB: s.db, Chain: s.chain, Opts: s.opts, Parser: s.parser, NoBackslash: s.noBackslash, InfoSchema: s.infoSchema, Shadowed: s.tempTables}
 }
 
 func (s *Session) updateStatus() {
@@ -717,6 +721,16 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 			if explainPrefix.MatchString(sql) {
 				return s.passthrough(sql, args, binary) // EXPLAIN of DML: plan only
 			}
+			// Invalid SQL is MySQL's syntax error, not a refusal: let MySQL
+			// prepare it (never executed).
+			if _, perr := s.be.Execute("PREPARE `_bm_syntax` FROM " + catalog.QuoteString(sql, s.noBackslash)); perr != nil {
+				var me *mysql.MyError
+				if errors.As(unwrapMyError(perr), &me) && me.Code == 1064 {
+					return nil, me
+				}
+			} else {
+				_, _ = s.be.Execute("DEALLOCATE PREPARE `_bm_syntax`")
+			}
 			return nil, rewrite.Unsupported(fmt.Sprintf("this statement on branched tables (parser: %v)", err))
 		}
 		return s.passthrough(sql, args, binary)
@@ -936,6 +950,15 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 					return s.doDropViews(x, n, sql)
 				}
 			}
+		} else if s.allTemporary(n.Tables) || n.TemporaryKeyword != ast.TemporaryNone {
+			// MySQL drops the temporary table that shadows a base table.
+			r, err := s.passthrough(sql, args, binary)
+			if err == nil {
+				for _, tn := range n.Tables {
+					delete(s.tempTables, s.tempKey(tn))
+				}
+			}
+			return r, err
 		}
 	case *ast.AlterTableStmt:
 		if t := x.ManagedTable(n.Table); t != nil {
@@ -978,6 +1001,24 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 	case *ast.DeallocateStmt:
 		return s.doDeallocate(n, sql)
 	case *ast.CreateTableStmt:
+		if n.TemporaryKeyword != ast.TemporaryNone && !(n.ReferTable != nil && x.ManagedTable(n.ReferTable) != nil) {
+			// A temporary table is the session's own: never branched, and
+			// it hides a branched table of the same name.
+			var r *mysql.Result
+			var err error
+			if n.Select != nil {
+				r, err = s.generic(x, st, sql, args, false)
+			} else {
+				r, err = s.passthrough(sql, args, binary)
+			}
+			if err == nil {
+				if s.tempTables == nil {
+					s.tempTables = map[string]bool{}
+				}
+				s.tempTables[s.tempKey(n.Table)] = true
+			}
+			return r, err
+		}
 		if n.ReferTable != nil {
 			if src := x.ManagedTable(n.ReferTable); src != nil {
 				return s.doCreateLike(x, n, src)
@@ -1863,4 +1904,24 @@ func (v *rowAliasBinder) Leave(n ast.Node) (ast.Node, bool) {
 		col = mapped
 	}
 	return &ast.ValuesExpr{Column: &ast.ColumnNameExpr{Name: &ast.ColumnName{Name: ast.NewCIStr(col)}}}, true
+}
+
+func (s *Session) tempKey(tn *ast.TableName) string {
+	db := tn.Schema.O
+	if db == "" {
+		db = s.db
+	}
+	return strings.ToLower(db + "." + tn.Name.O)
+}
+
+func (s *Session) allTemporary(tns []*ast.TableName) bool {
+	if len(tns) == 0 {
+		return false
+	}
+	for _, tn := range tns {
+		if !s.tempTables[s.tempKey(tn)] {
+			return false
+		}
+	}
+	return true
 }
