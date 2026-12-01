@@ -1494,6 +1494,11 @@ func TestLogicalViews(t *testing.T) {
 	expectErr(t, err, 1348)
 	_, err = a.ExecContext(ctx, "INSERT INTO renamed VALUES (78, 'x', 'Utrecht', 79)")
 	expectErr(t, err, 1471)
+	// ...in multi-table UPDATEs too.
+	mustExec(t, a, "UPDATE renamed r JOIN orders o ON o.customer_id = r.cid SET r.label = CONCAT(r.label, '+') WHERE o.id = 12")
+	expect(t, rows(t, a, "SELECT name FROM customer WHERE id = 3"), "Carol+")
+	_, err = a.ExecContext(ctx, "UPDATE renamed r JOIN orders o ON o.customer_id = r.cid SET r.plus1 = 1")
+	expectErr(t, err, 1348)
 	// INSERT into a join view whose columns all come from one table.
 	mustExec(t, a, "CREATE VIEW cust_orders AS SELECT o.id, o.customer_id, o.amount FROM orders o JOIN customer c ON c.id = o.customer_id")
 	mustExec(t, a, "INSERT INTO cust_orders (id, customer_id, amount) VALUES (500, 1, 9)")

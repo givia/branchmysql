@@ -231,20 +231,8 @@ func (s *Session) expandViewTargets(x *rewrite.Ctx, refs *ast.TableRefsClause, k
 			return nil, nil, rewrite.Unsupported("writing through a view WITH CHECK OPTION over branched tables")
 		}
 		base, where, from, cols, ok := s.mergeView(x, src.tn)
-		if ok && cols != nil && len(srcs) > 1 {
-			// Column mapping in multi-table statements: not handled, but an
-			// assignment to a computed column is MySQL's 1348 first.
-			if kind == "UPDATE" && assigned != nil {
-				for _, a := range assigned {
-					if strings.EqualFold(a.Column.Table.O, src.alias) {
-						l := strings.ToLower(a.Column.Name.O)
-						if _, isView := cols.expr[l]; isView && cols.plain[l] == "" {
-							return nil, nil, mysql.NewError(1348, fmt.Sprintf("Column '%s' is not updatable", a.Column.Name.O))
-						}
-					}
-				}
-			}
-			ok = false
+		if ok && cols != nil && len(srcs) > 1 && kind == "DELETE" {
+			ok = false // nothing to map in a DELETE target, but keep it simple
 		}
 		if !ok {
 			if isTarget {
@@ -298,6 +286,9 @@ func (s *Session) prepareViewDML(x *rewrite.Ctx, st ast.StmtNode) error {
 				for _, it := range n.Order.Items {
 					it.Expr = m.exprs(x, it.Expr)
 				}
+			}
+			if n.TableRefs != nil {
+				m.joinConditions(x, n.TableRefs.TableRefs)
 			}
 		}
 		n.Where = andExpr(n.Where, cond)
@@ -522,4 +513,21 @@ func (s *Session) joinViewInsert(x *rewrite.Ctx, tn *ast.TableName) (*ast.TableN
 	}
 	cols.order = names
 	return target.tn, cols, true
+}
+
+// joinConditions maps view column references in ON clauses.
+func (m *viewMap) joinConditions(x *rewrite.Ctx, n ast.ResultSetNode) {
+	j, ok := n.(*ast.Join)
+	if !ok || j == nil {
+		return
+	}
+	if j.On != nil {
+		j.On.Expr = m.exprs(x, j.On.Expr)
+	}
+	if j.Left != nil {
+		m.joinConditions(x, j.Left)
+	}
+	if j.Right != nil {
+		m.joinConditions(x, j.Right)
+	}
 }
