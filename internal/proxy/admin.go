@@ -19,6 +19,7 @@ import (
 //	BRANCH USE <name> [AT <revision>]      switch branch; AT gives a read-only historical view
 //	BRANCH CURRENT                         current branch, revision bound and chain
 //	BRANCH LIST                            all branches
+//	BRANCH DELETE <name>                   delete a branch without children and all its rows (alias: DROP)
 //	BRANCH MANAGE <table> [<table> ...]    convert tables (FK-linked ones together) into branched tables
 //	BRANCH TABLES                          managed tables
 //	BRANCH STRATEGY <latest|notexists|window> [POINT ON|OFF]   session read strategy (benchmarks)
@@ -40,7 +41,7 @@ func (s *Session) admin(sql string) (*mysql.Result, error) {
 	sql = strings.TrimSuffix(strings.TrimSpace(sql), ";")
 	f := strings.Fields(sql)
 	if len(f) < 2 {
-		return nil, adminErr("usage: BRANCH CREATE|USE|CURRENT|LIST|MANAGE|TABLES|STRATEGY ...")
+		return nil, adminErr("usage: BRANCH CREATE|USE|CURRENT|LIST|DELETE|MANAGE|TABLES|STRATEGY ...")
 	}
 	cmd := strings.ToUpper(f[1])
 	if s.inTx && cmd != "CURRENT" && cmd != "LIST" && cmd != "TABLES" {
@@ -79,6 +80,35 @@ func (s *Session) admin(sql string) (*mysql.Result, error) {
 			return nil, err
 		}
 		return s.simple([]string{"branch", "id", "parent", "fork_revision"}, [][]any{{b.Name, b.ID, parent.Name, b.ForkRev}})
+	case "DELETE", "DROP":
+		if len(f) != 3 {
+			return nil, adminErr("usage: BRANCH DELETE <name>")
+		}
+		name := unident(f[2])
+		b, err := s.p.cat.Branch(s.be, name)
+		if err != nil {
+			return nil, err
+		}
+		if name == s.p.cfg.DefaultBranch {
+			return nil, adminErr("branch '%s' is the proxy's default branch and cannot be deleted", name)
+		}
+		if b.ID == s.branch.ID {
+			return nil, adminErr("branch '%s' is the current branch; BRANCH USE another one first", name)
+		}
+		if kids := s.p.cat.ChildBranches(b.ID); len(kids) > 0 {
+			return nil, adminErr("branch '%s' has child branches (%s); delete them first", name, strings.Join(kids, ", "))
+		}
+		if n := s.p.branchUsers(b.ID); n > 0 {
+			return nil, adminErr("branch '%s' is in use by %d other session(s)", name, n)
+		}
+		if _, err := s.be.Execute("COMMIT"); err != nil {
+			return nil, err
+		}
+		rows, err := s.p.cat.DeleteBranch(s.be, b)
+		if err != nil {
+			return nil, err
+		}
+		return &mysql.Result{AffectedRows: uint64(rows)}, nil
 	case "USE":
 		if len(f) != 3 && !(len(f) == 5 && strings.EqualFold(f[3], "AT")) {
 			return nil, adminErr("usage: BRANCH USE <name> [AT <revision>]")

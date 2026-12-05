@@ -312,12 +312,16 @@ func (s *Session) doSelect(x *rewrite.Ctx, st ast.StmtNode, sql string, args []a
 			t = x.ManagedTable(tn)
 		}
 		if t != nil {
-			switch sel.LockInfo.LockType {
-			case ast.SelectLockForUpdate, ast.SelectLockForShare:
-			default:
-				return nil, rewrite.Unsupported("NOWAIT / SKIP LOCKED / WAIT n on branched tables")
-			}
-			if s.inTx {
+			if shared, skip, ok := nonBlockingLock(sel.LockInfo.LockType); ok {
+				// Also under autocommit: the rows locked by others are
+				// skipped (or refused) even though our locks end with the
+				// statement.
+				if err := s.lockForSelectNonBlocking(x, sel, t, aliasOf(ts, tn), shared, skip); err != nil {
+					return nil, err
+				}
+			} else if lt := sel.LockInfo.LockType; lt != ast.SelectLockForUpdate && lt != ast.SelectLockForShare {
+				return nil, rewrite.Unsupported("FOR UPDATE WAIT n on branched tables")
+			} else if s.inTx {
 				if err := s.lockForSelect(x, sel, t, aliasOf(ts, tn)); err != nil {
 					return nil, err
 				}

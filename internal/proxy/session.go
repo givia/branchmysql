@@ -205,6 +205,9 @@ func (s *Session) sessionDefaults() error {
 
 func (s *Session) close() {
 	s.p.preds.release(s)
+	if s.branch != nil {
+		s.p.useBranch(s.branch.ID, 0)
+	}
 	if s.be != nil {
 		if s.inTx && s.tableLocks != nil && s.autocommit {
 			// Under LOCK TABLES with autocommit MySQL had committed each statement.
@@ -226,6 +229,11 @@ func (s *Session) setBranch(b *catalog.Branch, asOf int64) error {
 	if err != nil {
 		return err
 	}
+	old := int64(0)
+	if s.branch != nil {
+		old = s.branch.ID
+	}
+	s.p.useBranch(old, b.ID)
 	s.branch, s.asOf, s.chain = b, asOf, chain
 	return nil
 }
@@ -1629,8 +1637,13 @@ func (s *Session) commitTx() (*mysql.Result, error) {
 
 func (s *Session) publish() error {
 	b := s.branch.ID
-	if _, err := s.be.Execute(fmt.Sprintf("UPDATE %s SET head_revision = head_revision + 1 WHERE id = %d", s.p.cat.T(catalog.BranchesTable), b)); err != nil {
+	// A branch being deleted (renamed by BRANCH DELETE) takes no commits.
+	ur, err := s.be.Execute(fmt.Sprintf("UPDATE %s SET head_revision = head_revision + 1 WHERE id = %d AND name NOT LIKE '#deleted-%%'", s.p.cat.T(catalog.BranchesTable), b))
+	if err != nil {
 		return err
+	}
+	if ur.AffectedRows == 0 {
+		return mysql.NewError(mysql.ER_UNKNOWN_ERROR, fmt.Sprintf("BranchMySQL: branch '%s' was deleted; the transaction was rolled back", s.branch.Name))
 	}
 	r, err := s.be.Execute(fmt.Sprintf("SELECT head_revision FROM %s WHERE id = %d", s.p.cat.T(catalog.BranchesTable), b))
 	if err != nil {

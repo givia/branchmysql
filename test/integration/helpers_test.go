@@ -28,6 +28,8 @@ type env struct {
 	db      string
 	addr    string
 	backend *sql.DB // direct backend access (verification only)
+	proxy   *proxy.Proxy
+	cfg     *mysql.Config
 }
 
 func backendDSN(t testing.TB) *mysql.Config {
@@ -80,7 +82,7 @@ func newEnv(t testing.TB, name string, opts rewrite.Options, schema []string, ma
 	if c, ok := t.(*testing.T); ok {
 		c.Cleanup(func() { ln.Close() })
 	}
-	e := &env{db: name, addr: ln.Addr().String(), backend: be}
+	e := &env{db: name, addr: ln.Addr().String(), backend: be, proxy: p, cfg: cfg}
 	if c, ok := t.(*testing.T); ok {
 		e.t = c
 	}

@@ -72,6 +72,29 @@ type Proxy struct {
 	purgeEvery time.Duration
 	started    sync.Once
 	side       chan *client.Conn // autocommit connections for lock-record creation
+
+	usersMu sync.Mutex
+	users   map[int64]int // sessions per branch id (this process)
+}
+
+// useBranch moves one session from branch old to branch b (0: none).
+func (p *Proxy) useBranch(old, b int64) {
+	p.usersMu.Lock()
+	defer p.usersMu.Unlock()
+	if old != 0 {
+		if p.users[old]--; p.users[old] <= 0 {
+			delete(p.users, old)
+		}
+	}
+	if b != 0 {
+		p.users[b]++
+	}
+}
+
+func (p *Proxy) branchUsers(b int64) int {
+	p.usersMu.Lock()
+	defer p.usersMu.Unlock()
+	return p.users[b]
 }
 
 // New connects to the backend, bootstraps metadata and prepares the server.
@@ -120,7 +143,7 @@ func New(cfg Config) (*Proxy, error) {
 	if purge <= 0 {
 		purge = time.Minute
 	}
-	return &Proxy{cfg: cfg, cat: cat, srv: srv, preds: newPredRegistry(), purgeEvery: purge, side: make(chan *client.Conn, 8)}, nil
+	return &Proxy{cfg: cfg, cat: cat, srv: srv, preds: newPredRegistry(), purgeEvery: purge, side: make(chan *client.Conn, 8), users: map[int64]int{}}, nil
 }
 
 // Catalog exposes the metadata cache (used by tests and tools).

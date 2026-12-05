@@ -2,6 +2,8 @@ package integration
 
 import (
 	"context"
+
+	"github.com/go-mysql-org/go-mysql/client"
 	"net"
 
 	"database/sql"
@@ -479,7 +481,6 @@ func TestUnsupportedIsExplicit(t *testing.T) {
 	ctx := context.Background()
 	for _, q := range []string{
 		"SELECT * FROM customer c JOIN orders o ON o.customer_id = c.id FOR UPDATE",
-		"SELECT * FROM customer WHERE id = 1 FOR UPDATE NOWAIT",
 		"ALTER TABLE customer DROP PRIMARY KEY",
 		"ALTER TABLE orders ADD CONSTRAINT fk FOREIGN KEY (customer_id) REFERENCES customer (id)",
 		"ALTER TABLE customer ADD COLUMN branch_id INT",
@@ -2303,4 +2304,203 @@ func TestTemporaryTablesAutoManage(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
+}
+
+func TestSkipLockedNowait(t *testing.T) {
+	e := newEnv(t, "bm_skiplocked", defaultOpts(), shopSchema, "customer", "orders")
+	ctx := context.Background()
+	integ := e.conn(t, "")
+	mustExec(t, integ, "BRANCH CREATE A")
+	w1, w2, w3 := e.conn(t, "A"), e.conn(t, "A"), e.conn(t, "A")
+
+	// A job queue: each worker takes the first row nobody else holds.
+	mustExec(t, w1, "BEGIN")
+	expect(t, rows(t, w1, "SELECT id FROM customer WHERE city = 'Amsterdam' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED"), "1")
+	mustExec(t, w2, "BEGIN")
+	expect(t, rows(t, w2, "SELECT id FROM customer WHERE city = 'Amsterdam' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED"), "2")
+	// LIMIT applies after skipping; the offset rows are locked too.
+	expect(t, rows(t, w3, "SELECT id FROM customer ORDER BY id LIMIT 1, 2 FOR UPDATE SKIP LOCKED"), "4", "5")
+	expect(t, rows(t, w3, "SELECT id FROM customer ORDER BY id FOR SHARE SKIP LOCKED"), "3", "4", "5")
+	expect(t, rows(t, w3, "SELECT id, name FROM customer WHERE id IN (1, 3) FOR UPDATE SKIP LOCKED"), "3|Carol")
+
+	// NOWAIT fails at once on a row another transaction holds ...
+	start := time.Now()
+	_, err := tryRows(w3, "SELECT id FROM customer WHERE id = 1 FOR UPDATE NOWAIT")
+	expectErr(t, err, 3572)
+	_, err = tryRows(w3, "SELECT id FROM customer WHERE city = 'Amsterdam' FOR SHARE NOWAIT")
+	expectErr(t, err, 3572)
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("NOWAIT waited %v", time.Since(start))
+	}
+	// ... and locks the free ones, so a writer of them waits.
+	mustExec(t, w3, "BEGIN")
+	expect(t, rows(t, w3, "SELECT id, city FROM customer WHERE id = 3 FOR UPDATE NOWAIT"), "3|Utrecht")
+	_, err = tryRows(w1, "SELECT id FROM customer WHERE id = 3 FOR UPDATE NOWAIT")
+	expectErr(t, err, 3572)
+	// Shared locks do not conflict with each other.
+	mustExec(t, w1, "ROLLBACK")
+	mustExec(t, w1, "BEGIN")
+	expect(t, rows(t, w1, "SELECT id FROM customer WHERE id = 4 FOR SHARE NOWAIT"), "4")
+	expect(t, rows(t, w2, "SELECT id FROM customer WHERE id = 4 FOR SHARE SKIP LOCKED"), "4")
+	expect(t, rows(t, integ, "SELECT id FROM customer WHERE id = 4 FOR UPDATE SKIP LOCKED"), "4") // other branch: other lock records
+	mustExec(t, w1, "ROLLBACK")
+	mustExec(t, w2, "ROLLBACK")
+	mustExec(t, w3, "ROLLBACK")
+
+	// Rows written (and so locked) by an open transaction, including a new
+	// key whose lock record does not exist yet.
+	mustExec(t, w1, "BEGIN")
+	mustExec(t, w1, "UPDATE customer SET city = 'Rotterdam' WHERE id = 5")
+	mustExec(t, w1, "INSERT INTO customer (id, name, city) VALUES (77, 'New', 'Amsterdam')")
+	expect(t, rows(t, w2, "SELECT id FROM customer WHERE id >= 4 ORDER BY id FOR UPDATE SKIP LOCKED"), "4")
+	_, err = tryRows(w2, "SELECT id FROM customer WHERE id = 5 FOR UPDATE NOWAIT")
+	expectErr(t, err, 3572)
+	mustExec(t, w1, "COMMIT")
+	expect(t, rows(t, w2, "SELECT id FROM customer WHERE id >= 4 ORDER BY id FOR UPDATE SKIP LOCKED"), "4", "5", "77")
+
+	// Prepared statements bind LIMIT and the predicate first.
+	mustExec(t, w1, "BEGIN")
+	expect(t, rows(t, w1, "SELECT id FROM customer WHERE id > ? ORDER BY id LIMIT ? FOR UPDATE SKIP LOCKED", 1, 1), "2")
+	expect(t, rows(t, w2, "SELECT id FROM customer WHERE id > ? ORDER BY id LIMIT ? FOR UPDATE SKIP LOCKED", 1, 1), "3")
+	mustExec(t, w1, "ROLLBACK")
+
+	// Concurrent workers: every job is claimed exactly once, nobody waits.
+	for i := 0; i < 40; i++ {
+		mustExec(t, w1, "INSERT INTO orders VALUES (?, 1, 0)", 1000+i)
+	}
+	var mu sync.Mutex
+	claimed := map[string]int{}
+	var wg sync.WaitGroup
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			c := e.conn(t, "A")
+			for {
+				tx, err := c.BeginTx(ctx, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				var id string
+				err = tx.QueryRowContext(ctx, "SELECT id FROM orders WHERE amount = 0 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED").Scan(&id)
+				if err == sql.ErrNoRows {
+					tx.Rollback()
+					return
+				}
+				if err == nil {
+					_, err = tx.ExecContext(ctx, "UPDATE orders SET amount = ? WHERE id = ?", w+1, id)
+				}
+				if err == nil {
+					err = tx.Commit()
+				}
+				if err != nil {
+					t.Error(err)
+					tx.Rollback()
+					return
+				}
+				mu.Lock()
+				claimed[id]++
+				mu.Unlock()
+			}
+		}(w)
+	}
+	wg.Wait()
+	if len(claimed) != 40 {
+		t.Fatalf("claimed %d jobs, want 40", len(claimed))
+	}
+	for id, n := range claimed {
+		if n != 1 {
+			t.Fatalf("job %s claimed %d times", id, n)
+		}
+	}
+	expect(t, rows(t, w1, "SELECT COUNT(*) FROM orders WHERE id >= 1000 AND amount = 0"), "0")
+}
+
+func TestBranchDelete(t *testing.T) {
+	e := newEnv(t, "bm_brdelete", defaultOpts(), shopSchema, "customer", "orders")
+	ctx := context.Background()
+	integ := e.conn(t, "")
+	mustExec(t, integ, "BRANCH CREATE A")
+	mustExec(t, integ, "BRANCH CREATE B FROM A")
+	a := e.open(t, "A")
+	mustExec(t, a, "UPDATE customer SET city = 'X' WHERE id <= 3")
+	mustExec(t, a, "INSERT INTO orders VALUES (99, 1, 1)")
+	mustExec(t, a, "DELETE FROM orders WHERE id = 10")
+	a.Close()
+
+	// Refused: the root, a branch with children, the current branch.
+	_, err := integ.ExecContext(ctx, "BRANCH DELETE integration")
+	if err == nil || !strings.Contains(err.Error(), "cannot be deleted") {
+		t.Fatalf("root delete: %v", err)
+	}
+	_, err = integ.ExecContext(ctx, "BRANCH DELETE A")
+	if err == nil || !strings.Contains(err.Error(), "child branches (B)") {
+		t.Fatalf("parent delete: %v", err)
+	}
+	// In use by another session.
+	b := e.conn(t, "B")
+	expect(t, rows(t, b, "SELECT COUNT(*) FROM customer WHERE city = 'X'"), "0") // forked before A's changes
+	_, err = integ.ExecContext(ctx, "BRANCH DELETE B")
+	if err == nil || !strings.Contains(err.Error(), "in use") {
+		t.Fatalf("in-use delete: %v", err)
+	}
+	_, err = b.ExecContext(ctx, "BRANCH DELETE B")
+	if err == nil || !strings.Contains(err.Error(), "current branch") {
+		t.Fatalf("current delete: %v", err)
+	}
+	mustExec(t, b, "BRANCH USE integration")
+	mustExec(t, integ, "BRANCH DELETE B")
+	// A's last session closed above; the proxy notices asynchronously.
+	var r sql.Result
+	for i := 0; ; i++ {
+		r, err = integ.ExecContext(ctx, "BRANCH DROP A")
+		if err == nil || i == 50 || !strings.Contains(err.Error(), "in use") {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := r.RowsAffected(); n != 5 { // 3 customers, 1 new order, 1 deletion marker
+		t.Fatalf("rows deleted: %d", n)
+	}
+	expect(t, rows(t, integ, "SELECT COUNT(*) FROM customer WHERE city = 'X'"), "0")
+	expect(t, rows(t, e.backend, "SELECT name FROM _bm_branches ORDER BY id"), "integration")
+	expect(t, rows(t, e.backend, "SELECT COUNT(*) FROM customer WHERE branch_id <> 1"), "0")
+	expect(t, rows(t, e.backend, "SELECT COUNT(*) FROM orders WHERE branch_id <> 1"), "0")
+	expect(t, rows(t, e.backend, "SELECT COUNT(*) FROM _bm_locks WHERE branch_id <> 1"), "0")
+	_, err = integ.ExecContext(ctx, "BRANCH USE A")
+	expectErr(t, err, 1049)
+	if _, err := e.open(t, "A").Exec("SELECT 1"); err == nil {
+		t.Fatal("login to a deleted branch succeeded")
+	}
+	// The name can be used again; the new branch starts from the parent.
+	mustExec(t, integ, "BRANCH CREATE A")
+	a2 := e.conn(t, "A")
+	expect(t, rows(t, a2, "SELECT COUNT(*) FROM orders"), "4")
+
+	// A transaction still open on a branch that another proxy process
+	// deletes cannot commit (simulated: the branch row renamed directly).
+	mustExec(t, a2, "BEGIN")
+	mustExec(t, a2, "UPDATE orders SET amount = 0 WHERE id = 10")
+	mustExec(t, e.backend, "UPDATE _bm_branches SET name = CONCAT('#deleted-', id) WHERE name = 'A'")
+	if _, err := a2.ExecContext(ctx, "COMMIT"); err == nil || !strings.Contains(err.Error(), "was deleted") {
+		t.Fatalf("commit on a deleted branch: %v", err)
+	}
+	// The interrupted deletion is finished by maintenance (called directly here).
+	mustExec(t, e.backend, "INSERT INTO orders (id, customer_id, amount, branch_id, revision, is_deleted) VALUES (500, 1, 1, (SELECT id FROM _bm_branches WHERE name LIKE '#deleted-%'), 1, 0)")
+	_, err = integ.ExecContext(ctx, "BRANCH CREATE C FROM A")
+	expectErr(t, err, 1049)
+	cc, err := client.Connect(e.cfg.Addr, e.cfg.User, e.cfg.Passwd, e.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cc.Close()
+	if err := e.proxy.Catalog().FinishDeletedBranches(cc); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, rows(t, e.backend, "SELECT name FROM _bm_branches ORDER BY id"), "integration")
+	expect(t, rows(t, e.backend, "SELECT COUNT(*) FROM orders WHERE branch_id <> 1"), "0")
 }

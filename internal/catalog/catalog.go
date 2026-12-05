@@ -578,6 +578,9 @@ func (c *Catalog) loadBranches(conn *client.Conn) error {
 		b.Name, _ = r.GetString(i, 1)
 		b.ParentID, _ = r.GetInt(i, 2)
 		b.ForkRev, _ = r.GetInt(i, 3)
+		if isDeletedName(b.Name) {
+			continue
+		}
 		branches[b.ID] = b
 		byName[b.Name] = b
 	}
@@ -606,20 +609,15 @@ func (c *Catalog) TableNames() []string {
 	return n
 }
 
-// Branch looks a branch up by name, reloading the branch list on a miss.
-// Branch rows other than head_revision are immutable, so caching is safe.
+// Branch looks a branch up by name. The list is reloaded every time (it is
+// small, and this runs only at login and on BRANCH commands), so a branch
+// deleted through another proxy process is not served from the cache.
 func (c *Catalog) Branch(conn *client.Conn, name string) (*Branch, error) {
-	c.mu.RLock()
-	b := c.byName[name]
-	c.mu.RUnlock()
-	if b != nil {
-		return b, nil
-	}
 	if err := c.loadBranches(conn); err != nil {
 		return nil, err
 	}
 	c.mu.RLock()
-	b = c.byName[name]
+	b := c.byName[name]
 	c.mu.RUnlock()
 	if b == nil {
 		return nil, mysql.NewError(mysql.ER_BAD_DB_ERROR, fmt.Sprintf("BranchMySQL: unknown branch '%s'", name))
@@ -651,17 +649,153 @@ func (c *Catalog) Chain(b *Branch, ownBound int64) ([]Level, error) {
 // CreateBranch forks name from parent at the parent's current committed head.
 // No data is copied: one metadata row is inserted.
 func (c *Catalog) CreateBranch(conn *client.Conn, name string, parent *Branch) (*Branch, error) {
-	// A consistent read of head_revision returns the last *committed* head.
+	// A locking read of head_revision returns the last *committed* head.
 	// Revisions are allocated and published under the branch row lock at
 	// commit time, so every committed parent row has revision <= that head and
-	// every later commit gets a larger one.
-	_, err := conn.Execute(fmt.Sprintf(
-		`INSERT INTO %s (name, parent_id, fork_revision) SELECT %s, id, head_revision FROM %s WHERE id = %d`,
-		c.T(BranchesTable), QuoteString(name, false), c.T(BranchesTable), parent.ID))
+	// every later commit gets a larger one. The shared lock, held until the
+	// new row is committed, also keeps BRANCH DELETE of the parent out.
+	if _, err := conn.Execute("BEGIN"); err != nil {
+		return nil, err
+	}
+	r, err := conn.Execute(fmt.Sprintf(`SELECT head_revision, name FROM %s WHERE id = %d FOR SHARE`, c.T(BranchesTable), parent.ID))
+	if err == nil && (r.RowNumber() == 0 || isDeletedName(rowString(r, 1))) {
+		err = mysql.NewError(mysql.ER_BAD_DB_ERROR, fmt.Sprintf("BranchMySQL: unknown branch '%s'", parent.Name))
+	}
+	if err == nil {
+		head, _ := r.GetInt(0, 0)
+		_, err = conn.Execute(fmt.Sprintf(`INSERT INTO %s (name, parent_id, fork_revision) VALUES (%s, %d, %d)`,
+			c.T(BranchesTable), QuoteString(name, false), parent.ID, head))
+	}
 	if err != nil {
+		_, _ = conn.Execute("ROLLBACK")
+		return nil, err
+	}
+	if _, err := conn.Execute("COMMIT"); err != nil {
 		return nil, err
 	}
 	return c.Branch(conn, name)
+}
+
+func rowString(r *mysql.Result, col int) string {
+	v, _ := r.GetString(0, col)
+	return v
+}
+
+// deletedPrefix marks a branch whose deletion has started: the row keeps its
+// id (and its lock) until every row of the branch is gone, but no session can
+// use it, fork it or commit to it. Branch names cannot contain '#'.
+const deletedPrefix = "#deleted-"
+
+func isDeletedName(n string) bool { return strings.HasPrefix(n, deletedPrefix) }
+
+// DeleteBranch removes a branch and all of its rows. It fails for the root
+// branch and for a branch that other branches were forked from. The branch
+// row is first renamed (in a transaction holding its lock, which commits
+// and forks also take), so from then on nobody can use, fork or commit to
+// it; then its rows and lock records are deleted in batches, and finally the
+// row itself. A deletion that stops half-way is finished by
+// FinishDeletedBranches.
+func (c *Catalog) DeleteBranch(conn *client.Conn, b *Branch) (int64, error) {
+	if b.ParentID == 0 {
+		return 0, mysql.NewError(mysql.ER_UNKNOWN_ERROR, fmt.Sprintf("BranchMySQL: the root branch '%s' cannot be deleted", b.Name))
+	}
+	fail := func(err error) (int64, error) {
+		_, _ = conn.Execute("ROLLBACK")
+		return 0, err
+	}
+	if _, err := conn.Execute("BEGIN"); err != nil {
+		return 0, err
+	}
+	r, err := conn.Execute(fmt.Sprintf("SELECT name FROM %s WHERE id = %d FOR UPDATE", c.T(BranchesTable), b.ID))
+	if err != nil {
+		return fail(err)
+	}
+	if r.RowNumber() == 0 || isDeletedName(rowString(r, 0)) {
+		return fail(mysql.NewError(mysql.ER_BAD_DB_ERROR, fmt.Sprintf("BranchMySQL: unknown branch '%s'", b.Name)))
+	}
+	r, err = conn.Execute(fmt.Sprintf("SELECT name FROM %s WHERE parent_id = %d ORDER BY id FOR SHARE", c.T(BranchesTable), b.ID))
+	if err != nil {
+		return fail(err)
+	}
+	if r.RowNumber() > 0 {
+		var kids []string
+		for i := 0; i < r.RowNumber(); i++ {
+			n, _ := r.GetString(i, 0)
+			kids = append(kids, n)
+		}
+		return fail(mysql.NewError(mysql.ER_UNKNOWN_ERROR, fmt.Sprintf("BranchMySQL: branch '%s' has child branches (%s); delete them first", b.Name, strings.Join(kids, ", "))))
+	}
+	if _, err := conn.Execute(fmt.Sprintf("UPDATE %s SET name = %s WHERE id = %d", c.T(BranchesTable), QuoteString(fmt.Sprintf("%s%d", deletedPrefix, b.ID), false), b.ID)); err != nil {
+		return fail(err)
+	}
+	if _, err := conn.Execute("COMMIT"); err != nil {
+		return 0, err
+	}
+	_ = c.loadBranches(conn)
+	return c.purgeBranch(conn, b.ID)
+}
+
+// ChildBranches lists the names of the branches forked from id (as loaded).
+func (c *Catalog) ChildBranches(id int64) []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	var kids []string
+	for _, b := range c.branches {
+		if b.ParentID == id {
+			kids = append(kids, b.Name)
+		}
+	}
+	sort.Strings(kids)
+	return kids
+}
+
+// FinishDeletedBranches completes deletions that stopped half-way.
+func (c *Catalog) FinishDeletedBranches(conn *client.Conn) error {
+	r, err := conn.Execute(fmt.Sprintf("SELECT id FROM %s WHERE name LIKE '%s%%'", c.T(BranchesTable), deletedPrefix))
+	if err != nil {
+		return err
+	}
+	for i := 0; i < r.RowNumber(); i++ {
+		id, _ := r.GetInt(i, 0)
+		if _, err := c.purgeBranch(conn, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// purgeBranch deletes every row of a (renamed) branch, then the branch row.
+func (c *Catalog) purgeBranch(conn *client.Conn, id int64) (int64, error) {
+	if _, err := conn.Execute("COMMIT"); err != nil {
+		return 0, err
+	}
+	var total int64
+	for _, t := range c.allTables() {
+		for {
+			r, err := conn.Execute(fmt.Sprintf("DELETE FROM %s.%s WHERE %s = %d LIMIT 10000",
+				QuoteIdent(c.DB), QuoteIdent(t.Name), QuoteIdent(ColBranch), id))
+			if err == nil {
+				_, err = conn.Execute("COMMIT")
+			}
+			if err != nil {
+				return total, fmt.Errorf("deleting rows of branch %d from %s: %w", id, t.Name, err)
+			}
+			total += int64(r.AffectedRows)
+			if r.AffectedRows < 10000 {
+				break
+			}
+		}
+	}
+	for _, sql := range []string{
+		fmt.Sprintf("DELETE FROM %s WHERE branch_id = %d", c.T(LocksTable), id),
+		fmt.Sprintf("DELETE FROM %s WHERE id = %d AND name LIKE '%s%%'", c.T(BranchesTable), id, deletedPrefix),
+		"COMMIT",
+	} {
+		if _, err := conn.Execute(sql); err != nil {
+			return total, err
+		}
+	}
+	return total, c.loadBranches(conn)
 }
 
 // ---------------------------------------------------------------------------

@@ -218,8 +218,20 @@ MySQL. Other views give MySQL's "not updatable" error.
   branch row), read the new head *R*, renumber the transaction's rows
   `temp → R` (via `_bm_rev`), then COMMIT. Holding the branch-row lock from
   allocation to commit means revisions are published in commit order and
-  atomically. A concurrent `BRANCH CREATE` reads the last *committed* head, so
-  it sees all or none of a transaction (tested).
+  atomically. A concurrent `BRANCH CREATE` reads the parent's head with a
+  shared lock on its row, so it waits for a committing transaction and sees
+  all or none of it (tested).
+* **BRANCH DELETE** takes the branch row's X lock, refuses if other branches
+  were forked from it, and renames the row to `#deleted-<id>` in one short
+  transaction. From then on nobody can log in to it, fork it or commit to it
+  (the commit's `UPDATE` excludes renamed rows; a transaction open on it in
+  another proxy process fails at COMMIT and rolls back). Its rows and lock
+  records are then deleted in batches of 10,000, and finally the branch row.
+  A deletion that stops half-way (for example, a lock wait timeout behind a
+  long transaction) is finished by the maintenance task. In this proxy
+  process, a branch some session is using cannot be deleted; sessions of
+  other proxy processes still on it keep reading until they switch, and
+  their reads miss the rows already deleted.
 * **ROLLBACK** is InnoDB's rollback. Uncommitted rows never had a real revision
   and simply disappear, and `head_revision` is unchanged (tested).
 * Autocommit statements run in a proxy-managed `BEGIN … COMMIT`. Inside an
@@ -266,12 +278,15 @@ Autocommit statements on them run at the session's level natively.
 | Foreign-key locks | A child write locks the referenced parent key (PK or unique-value lock), the same lock a parent DELETE takes, so a child insert and a parent delete serialize in either order (tested both ways). |
 | FOR SHARE | Shared: lock records are created on a side autocommit connection and read `FOR SHARE` in the transaction, so readers don't block each other; a writer of the key waits. |
 | **Range / gap / next-key locks** | **Predicate locks**, the branch-scoped equivalent. In a REPEATABLE READ transaction (InnoDB takes gap locks only there), a locking read or single-table UPDATE/DELETE whose WHERE is not a full-PK equality registers the WHERE on (table, branch) until the transaction ends, after its key locks are granted. A writer whose new or moved rows match another transaction's predicate undoes its statement, waits for that transaction and runs the statement again (an insert waiting on a gap lock). The predicate holder first waits for other transactions' uncommitted rows in the branch (probed with `FOR SHARE NOWAIT`, waited for in the proxy). Other branches are never blocked. Tested: inserts and updates into a locked range wait, the range is phantom-free, READ COMMITTED takes no range locks, lock wait timeout and deadlock. A multi-table UPDATE/DELETE locks each target table as a whole in the branch (its condition spans other tables), as does SERIALIZABLE for reads it can't express as one predicate. |
-| NOWAIT / SKIP LOCKED / WAIT n, FOR UPDATE over joins | Refused (1235). |
+| `NOWAIT` / `SKIP LOCKED` | On single-table `FOR UPDATE` / `FOR SHARE` reads of a branched table. Missing lock records are created on a side connection, then locked in the transaction with the same option, so InnoDB itself skips or refuses (3572) records other transactions hold. `SKIP LOCKED` locks candidate rows in order only until `LIMIT` (offset included) is filled, re-checks each locked row against the `WHERE` (its holder may have changed it), and reads only the rows it locked. Neither takes a predicate lock (InnoDB's options also concern row locks only). Under autocommit the rows locked by others are still skipped or refused. A lock record that another transaction is creating at that moment (a new key it is inserting) is waited for up to one second, then counted as locked. Tested: a job queue with 8 concurrent workers claims each of 40 jobs exactly once. |
+| `WAIT n`, FOR UPDATE over joins | Refused (1235). (`WAIT n` is not MySQL syntax.) |
 | `LOCK TABLES` | Per-branch emulation: a proxy transaction from `LOCK TABLES` to `UNLOCK TABLES` holds a table-level lock record per table (shared for READ, exclusive for WRITE: LOCK TABLES sessions exclude each other as in MySQL) and a whole-table range lock (other sessions' writes to the table in the branch wait). 1100 for unlocked branched tables and 1099 for writes to READ-locked ones; COMMIT keeps the locks; with autocommit the work commits at UNLOCK TABLES or disconnect. Not emulated: a WRITE lock does not block other sessions' plain reads (they see the last committed state). Locking branched and unbranched tables together is refused. |
 | Deadlocks | Lock records are InnoDB rows, so InnoDB detects cycles among key locks and returns 1213. Waits for predicate locks happen in the proxy, which keeps a wait-for graph and returns 1213 (rolling the transaction back) when a wait would close a cycle; waits honor `innodb_lock_wait_timeout` (1205). A cycle that mixes a key-lock wait inside InnoDB with a predicate wait in the proxy is not detected and ends with the lock wait timeout. The commit-phase branch-row lock is always taken last and its holder never waits on key locks, so it cannot be part of a cycle. |
 
 The lock table grows by one row per key written per branch; a background task
-deletes records no transaction holds (`SKIP LOCKED`) every minute.
+deletes records no transaction holds (`SKIP LOCKED`) every minute, one batch
+per statement so that it holds them for milliseconds only (a `NOWAIT` reader
+that meets it retries once).
 
 ## 7. Compatibility status
 
@@ -291,7 +306,7 @@ deletes records no transaction holds (`SKIP LOCKED`) every minute.
 | `ONLY_FULL_GROUP_BY` | MySQL accepts `SELECT name … GROUP BY id` when `id` is the primary key. After rewriting, the physical key includes `branch_id` and `revision`, so MySQL rejects it (1055). The proxy then prepares the original statement against temporary tables with the logical definitions: if it fails there too the error is the application's (returned as is), otherwise the rewritten query runs without `ONLY_FULL_GROUP_BY`. |
 | Views | over branched tables: logical views (§4), read through the branch; merge views are updatable. Views created *before* their tables were branched are physical views and read physical rows: recreate them through the proxy. |
 | Stored routines, triggers | **unsafe**: their bodies run inside MySQL and read physical rows. `CALL` is not analyzed. Branching a table with triggers is refused. |
-| Refused with 1235 | `NOWAIT` / `SKIP LOCKED` / `WAIT n`, FOR UPDATE over joins, `LOAD DATA LOCAL` into branched tables, PARTITION selection, `UPDATE IGNORE` changing keys, LOCK TABLES of branched and unbranched tables together, the DDL listed in §4 |
+| Refused with 1235 | FOR UPDATE over joins, `LOAD DATA LOCAL` into branched tables, PARTITION selection, `UPDATE IGNORE` changing keys, LOCK TABLES of branched and unbranched tables together, the DDL listed in §4 |
 | Statements the parser cannot parse | passed through if their text names no managed table, otherwise refused |
 
 ## 8. Open issues

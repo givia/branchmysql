@@ -3,6 +3,7 @@ package proxy
 import (
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/go-mysql-org/go-mysql/client"
@@ -13,7 +14,8 @@ import (
 // Background maintenance, on a connection of its own:
 //   - every second: reload the catalog if another proxy process changed it;
 //   - every minute: delete lock records no transaction holds (the lock table
-//     otherwise grows by one row per key ever written per branch).
+//     otherwise grows by one row per key ever written per branch), and
+//     finish BRANCH DELETEs that stopped before all rows were gone.
 
 func (p *Proxy) maintain() {
 	var conn *client.Conn
@@ -51,6 +53,13 @@ func (p *Proxy) maintain() {
 			} else if n > 0 && p.cfg.Verbose {
 				log.Printf("lock purge: removed %d idle lock records", n)
 			}
+			// Finish deletions of branches that were interrupted.
+			if conn == nil {
+				continue
+			}
+			if err := p.cat.FinishDeletedBranches(conn); err != nil && p.cfg.Verbose {
+				log.Printf("branch delete: %v", err)
+			}
 		}
 	}
 }
@@ -70,11 +79,18 @@ func (p *Proxy) purgeLocks(conn *client.Conn) (int, error) {
 			return total, err
 		}
 		n := r.RowNumber()
-		for i := 0; i < n; i++ {
-			tid, _ := r.GetInt(i, 0)
-			bid, _ := r.GetInt(i, 1)
-			key, _ := r.GetString(i, 2)
-			if _, err := conn.Execute(fmt.Sprintf("DELETE FROM %s WHERE table_id = %d AND branch_id = %d AND lock_key = X'%s'", p.cat.T(catalog.LocksTable), tid, bid, key)); err != nil {
+		if n > 0 {
+			// One statement, so the records stay locked for milliseconds:
+			// a NOWAIT or SKIP LOCKED reader meeting the purge's lock would
+			// fail or skip the row.
+			var tuples []string
+			for i := 0; i < n; i++ {
+				tid, _ := r.GetInt(i, 0)
+				bid, _ := r.GetInt(i, 1)
+				key, _ := r.GetString(i, 2)
+				tuples = append(tuples, fmt.Sprintf("(%d, %d, X'%s')", tid, bid, key))
+			}
+			if _, err := conn.Execute(fmt.Sprintf("DELETE FROM %s WHERE (table_id, branch_id, lock_key) IN (%s)", p.cat.T(catalog.LocksTable), strings.Join(tuples, ", "))); err != nil {
 				conn.Execute("ROLLBACK")
 				return total, err
 			}

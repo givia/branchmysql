@@ -46,6 +46,7 @@ mysql -h127.0.0.1 -P3307 -u'app+feature' -papp app -e "UPDATE customer SET city 
 | `BRANCH CREATE <name> [FROM <parent>]` | fork at the parent's current committed revision (default parent: current branch) |
 | `BRANCH USE <name> [AT <revision>]` | switch the session's branch; `AT` gives a read-only historical view |
 | `BRANCH CURRENT` / `BRANCH LIST` | show the session's branch and chain / all branches |
+| `BRANCH DELETE <name>` (or `DROP`) | delete a branch and all of its rows; refused for the root and default branches, a branch with children, and a branch in use by a session of this proxy |
 | `BRANCH MANAGE <table> [<table> …]` | turn tables into branched tables (tables linked by foreign keys together) |
 | `BRANCH TABLES` | list managed tables |
 | `BRANCH STRATEGY <latest\|notexists\|window> [POINT ON\|OFF]` | per-session read plan (for benchmarking) |
