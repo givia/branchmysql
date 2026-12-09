@@ -82,6 +82,9 @@ type Session struct {
 	lastWarnings    *mysql.Result
 	keepWarnings    bool
 	broken          bool         // backend connection lost: close the client too
+	tr              *traceState  // trace participation (trace.go)
+	isShadow        bool         // the legacy twin of a session (no client)
+	txStmts         int          // statements run in the open transaction
 	busy            atomic.Bool  // a command is being handled
 	lastActive      atomic.Int64 // unix nanos of the last command
 	waitTimeout     atomic.Int64 // session wait_timeout in seconds
@@ -174,7 +177,7 @@ func (s *Session) init(c *server.Conn) error {
 	if err := s.refreshSQLMode(); err != nil {
 		return err
 	}
-	b, err := s.p.cat.Branch(be, branchName)
+	b, err := s.publicBranch(branchName)
 	if err != nil {
 		return err
 	}
@@ -204,6 +207,7 @@ func (s *Session) sessionDefaults() error {
 }
 
 func (s *Session) close() {
+	s.traceClose()
 	s.p.preds.release(s)
 	if s.branch != nil {
 		s.p.useBranch(s.branch.ID, 0)
@@ -625,6 +629,7 @@ func (s *Session) HandleOtherCommand(cmd byte, data []byte) error {
 				return err
 			}
 		}
+		s.resetTrace()
 		if err := s.be.ResetConnection(); err != nil {
 			return err
 		}
@@ -658,6 +663,9 @@ func (s *Session) handle(sql string, args []any, binary bool) (r *mysql.Result, 
 		if p := recover(); p != nil {
 			log.Printf("panic handling %q: %v\n%s", sql, p, debug.Stack())
 			err = mysql.NewError(mysql.ER_UNKNOWN_ERROR, fmt.Sprintf("BranchMySQL internal error: %v", p))
+			if s.tr != nil && s.tr.gate != nil {
+				err = s.traceAbort(fmt.Sprintf("internal error: %v", p))
+			}
 			if s.inTx {
 				_, _ = s.rollbackTx()
 			}
@@ -667,18 +675,9 @@ func (s *Session) handle(sql string, args []any, binary bool) (r *mysql.Result, 
 	s.pendingWarnings, s.keepWarnings = nil, false
 	s.pendingMulti = nil
 	s.extraWarnings = nil
-	for {
-		r, err = s.handle0(sql, args, binary)
-		var ra *retryAfter
-		if !errors.As(err, &ra) {
-			break
-		}
-		if err = s.waitAny([]*Session{ra.owner}, []chan struct{}{ra.done}); err != nil {
-			if isTxAborting(err) {
-				s.endTx()
-			}
-			break
-		}
+	r, err = s.dispatch(sql, args, binary)
+	if s.inTx && !txStarter.MatchString(sql) {
+		s.txStmts++
 	}
 	// Under LOCK TABLES a transaction always holds the table locks, also
 	// after COMMIT, ROLLBACK or a statement that commits implicitly.
@@ -719,9 +718,31 @@ func (s *Session) handle(sql string, args []any, binary bool) (r *mysql.Result, 
 		r = &mysql.Result{}
 	}
 	r.Status = 0
-	s.conn.SetWarnings(r.Warnings)
+	if s.conn != nil {
+		s.conn.SetWarnings(r.Warnings)
+	}
 	s.updateStatus()
 	return r, nil
+}
+
+var txStarter = regexp.MustCompile(`(?i)^\s*(BEGIN|START\s+TRANSACTION|SET\s)`)
+
+// handleRetry runs a statement, waiting and retrying when it ran into
+// another transaction's predicate lock.
+func (s *Session) handleRetry(sql string, args []any, binary bool) (r *mysql.Result, err error) {
+	for {
+		r, err = s.handle0(sql, args, binary)
+		var ra *retryAfter
+		if !errors.As(err, &ra) {
+			return r, err
+		}
+		if err = s.waitAny([]*Session{ra.owner}, []chan struct{}{ra.done}); err != nil {
+			if isTxAborting(err) {
+				s.endTx()
+			}
+			return r, err
+		}
+	}
 }
 
 func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, error) {
@@ -1595,6 +1616,7 @@ func (s *Session) pinSnapshot() error {
 
 func (s *Session) startTx() {
 	s.inTx = true
+	s.txStmts = 0
 	s.txSeq++
 	// Unique among concurrently open transactions on this MySQL server:
 	// backend connection ids are unique while the connection lives.

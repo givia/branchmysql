@@ -625,6 +625,23 @@ func (c *Catalog) Branch(conn *client.Conn, name string) (*Branch, error) {
 	return b, nil
 }
 
+// BranchByID returns a branch by id, reloading the list on a miss (branches
+// created by another process, such as trace workspaces). nil if unknown.
+func (c *Catalog) BranchByID(conn *client.Conn, id int64) (*Branch, error) {
+	c.mu.RLock()
+	b := c.branches[id]
+	c.mu.RUnlock()
+	if b != nil {
+		return b, nil
+	}
+	if err := c.loadBranches(conn); err != nil {
+		return nil, err
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.branches[id], nil
+}
+
 // Chain returns the visibility chain of b, nearest first. ownBound limits the
 // branch's own revisions (Unbounded for live sessions).
 func (c *Catalog) Chain(b *Branch, ownBound int64) ([]Level, error) {

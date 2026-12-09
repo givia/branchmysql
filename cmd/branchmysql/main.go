@@ -36,6 +36,9 @@ func main() {
 	tlsOff := flag.Bool("no-tls", env("BM_NO_TLS", "") != "", "disable TLS for clients")
 	metaDB := flag.String("meta-db", env("BM_META_DB", ""), "schema for BranchMySQL metadata tables (default: -db)")
 	autoManage := flag.Bool("auto-manage", env("BM_AUTO_MANAGE", "") != "", "TESTING ONLY: branch every eligible table created through the proxy")
+	traceRoles := flag.String("trace-roles", env("BM_TRACE_ROLES", ""), "trace roles of proxy users: user=aware|legacy[,...]")
+	traceRequired := flag.Bool("trace-required", env("BM_TRACE_REQUIRED", "") != "", "users with a trace role must send trace context with every statement")
+	traceLockWait := flag.Int("trace-lock-wait", 10, "seconds a traced statement waits for its trace's lock")
 	verbose := flag.Bool("v", env("BM_VERBOSE", "") != "", "log generated SQL")
 	flag.Parse()
 
@@ -45,6 +48,15 @@ func main() {
 		Rewrite: rewrite.Options{Strategy: rewrite.Strategy(*strategy), PointLookups: *point},
 		Verbose: *verbose, TLSCert: *tlsCert, TLSKey: *tlsKey, TLSOff: *tlsOff,
 		MetaDB: *metaDB, AutoManage: *autoManage,
+		TraceRoles: map[string]string{}, TraceRequired: *traceRequired, TraceLockWait: *traceLockWait,
+	}
+	for _, ur := range strings.Split(*traceRoles, ",") {
+		if u, r, ok := strings.Cut(strings.TrimSpace(ur), "="); ok {
+			if r != proxy.RoleAware && r != proxy.RoleLegacy {
+				log.Fatalf("trace role of %s must be aware or legacy, not %q", u, r)
+			}
+			cfg.TraceRoles[u] = r
+		}
 	}
 	for _, up := range strings.Split(*users, ",") {
 		u, p, _ := strings.Cut(up, ":")

@@ -21,6 +21,7 @@ import (
 
 	"github.com/givia/branchmysql/internal/catalog"
 	"github.com/givia/branchmysql/internal/rewrite"
+	"github.com/givia/branchmysql/internal/trace"
 )
 
 // Config configures a proxy instance.
@@ -58,6 +59,17 @@ type Config struct {
 	// BackendDB that can be branched becomes a managed table, and managed
 	// tables may be dropped.
 	AutoManage bool
+
+	// TraceRoles gives proxy users (services) their trace role: "aware"
+	// (traced statements run in the trace's target workspace) or "legacy"
+	// (run in both workspaces, validated). Users without a role cannot
+	// send traced statements. This is trusted configuration.
+	TraceRoles map[string]string
+	// TraceRequired: users with a role must send trace context with every
+	// statement (no ordinary statements).
+	TraceRequired bool
+	// TraceLockWait bounds waits for a trace's lock, in seconds (default 10).
+	TraceLockWait int
 }
 
 // BranchSeparator splits "user+branch" login names.
@@ -118,6 +130,9 @@ func New(cfg Config) (*Proxy, error) {
 	defer conn.Close()
 	cat := catalog.New(cfg.BackendDB, cfg.RootBranch, cfg.MetaDB)
 	if err := cat.Bootstrap(conn); err != nil {
+		return nil, err
+	}
+	if err := trace.Bootstrap(conn, cat); err != nil {
 		return nil, err
 	}
 	var key *rsa.PrivateKey

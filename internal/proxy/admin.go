@@ -10,6 +10,7 @@ import (
 
 	"github.com/givia/branchmysql/internal/catalog"
 	"github.com/givia/branchmysql/internal/rewrite"
+	"github.com/givia/branchmysql/internal/trace"
 )
 
 // Proxy-level commands. They start with the word BRANCH, which is not valid
@@ -58,7 +59,7 @@ func (s *Session) admin(sql string) (*mysql.Result, error) {
 		}
 		parent := s.branch
 		if len(f) == 5 {
-			p, err := s.p.cat.Branch(s.be, unident(f[4]))
+			p, err := s.publicBranch(unident(f[4]))
 			if err != nil {
 				return nil, err
 			}
@@ -85,7 +86,7 @@ func (s *Session) admin(sql string) (*mysql.Result, error) {
 			return nil, adminErr("usage: BRANCH DELETE <name>")
 		}
 		name := unident(f[2])
-		b, err := s.p.cat.Branch(s.be, name)
+		b, err := s.publicBranch(name)
 		if err != nil {
 			return nil, err
 		}
@@ -113,7 +114,7 @@ func (s *Session) admin(sql string) (*mysql.Result, error) {
 		if len(f) != 3 && !(len(f) == 5 && strings.EqualFold(f[3], "AT")) {
 			return nil, adminErr("usage: BRANCH USE <name> [AT <revision>]")
 		}
-		b, err := s.p.cat.Branch(s.be, unident(f[2]))
+		b, err := s.publicBranch(unident(f[2]))
 		if err != nil {
 			return nil, err
 		}
@@ -149,7 +150,8 @@ func (s *Session) admin(sql string) (*mysql.Result, error) {
 			[][]any{{s.branch.Name, s.branch.ID, head, asOf, strings.Join(chain, " > "), fmt.Sprintf("%s point=%v", s.opts.Strategy, s.opts.PointLookups)}})
 	case "LIST":
 		return s.be.Execute(`SELECT b.id, b.name, p.name AS parent, b.fork_revision, b.head_revision, b.created_at
-			FROM ` + s.p.cat.T(catalog.BranchesTable) + ` b LEFT JOIN ` + s.p.cat.T(catalog.BranchesTable) + ` p ON p.id = b.parent_id ORDER BY b.id`)
+			FROM ` + s.p.cat.T(catalog.BranchesTable) + ` b LEFT JOIN ` + s.p.cat.T(catalog.BranchesTable) + ` p ON p.id = b.parent_id
+			WHERE b.name NOT LIKE '~%' AND b.name NOT LIKE '#deleted-%' ORDER BY b.id`)
 	case "MANAGE":
 		names := f[2:]
 		if len(names) > 0 && strings.EqualFold(names[0], "TABLE") {
@@ -202,4 +204,13 @@ func (s *Session) simple(names []string, rows [][]any) (*mysql.Result, error) {
 		return nil, err
 	}
 	return mysql.NewResult(rs), nil
+}
+
+// publicBranch looks up a branch a client may name: trace workspaces are
+// private to their trace and reachable only through trace context.
+func (s *Session) publicBranch(name string) (*catalog.Branch, error) {
+	if trace.IsWorkspace(name) {
+		return nil, mysql.NewError(mysql.ER_BAD_DB_ERROR, fmt.Sprintf("BranchMySQL: unknown branch '%s'", name))
+	}
+	return s.p.cat.Branch(s.be, name)
 }

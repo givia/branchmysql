@@ -68,8 +68,9 @@ func newEnv(t testing.TB, name string, opts rewrite.Options, schema []string, ma
 	}
 	p, err := proxy.New(proxy.Config{
 		BackendAddr: cfg.Addr, BackendUser: cfg.User, BackendPassword: cfg.Passwd, BackendDB: name,
-		Users: map[string]string{"app": "secret"}, Rewrite: opts, Verbose: os.Getenv("BM_VERBOSE") != "",
+		Users: traceUsers(), Rewrite: opts, Verbose: os.Getenv("BM_VERBOSE") != "",
 		AutoManage: autoManage,
+		TraceRoles: traceRoles,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -93,6 +94,10 @@ func newEnv(t testing.TB, name string, opts rewrite.Options, schema []string, ma
 	}
 	return e
 }
+
+// traceRoles configures trace roles for proxies created by newEnv (set by
+// trace tests; users other than "app" get the password "secret" too).
+var traceRoles map[string]string
 
 func defaultOpts() rewrite.Options {
 	return rewrite.Options{Strategy: rewrite.Latest, PointLookups: true}
@@ -235,4 +240,27 @@ func waitDone(ch <-chan struct{}, d time.Duration) bool {
 	case <-time.After(d):
 		return false
 	}
+}
+
+func traceUsers() map[string]string {
+	u := map[string]string{"app": "secret"}
+	for name := range traceRoles {
+		u[name] = "secret"
+	}
+	return u
+}
+
+// openAs opens a pool for another proxy user.
+func (e *env) openAs(t testing.TB, user, branch string) *sql.DB {
+	if branch != "" {
+		user += "+" + branch
+	}
+	db, err := sql.Open("mysql", fmt.Sprintf("%s:secret@tcp(%s)/%s?timeout=5s", user, e.addr, e.db))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tt, ok := t.(*testing.T); ok {
+		tt.Cleanup(func() { db.Close() })
+	}
+	return db
 }
