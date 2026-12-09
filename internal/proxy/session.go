@@ -342,14 +342,17 @@ func (s *Session) HandleMultiQuery(query string) any {
 	if err != nil || len(stmts) == 0 || (len(stmts) > 1 && !s.multiStmts) {
 		return single()
 	}
+	// CALL's multi-result path bypasses statement routing: in a trace it
+	// takes the ordinary path, where it is refused.
+	multiCall := s.multiResults && !s.traceSensitive(query)
 	if len(stmts) == 1 {
-		if _, ok := stmts[0].(*ast.CallStmt); !ok || !s.multiResults {
+		if _, ok := stmts[0].(*ast.CallStmt); !ok || !multiCall {
 			return single()
 		}
 	}
 	m := &server.MultiResult{}
 	for _, st := range stmts {
-		if _, ok := st.(*ast.CallStmt); ok && s.multiResults {
+		if _, ok := st.(*ast.CallStmt); ok && multiCall {
 			rs, err := s.callMulti(st.Text())
 			m.Results = append(m.Results, rs...)
 			if err != nil {
@@ -1261,7 +1264,7 @@ func (s *Session) autoManage(x *rewrite.Ctx, st ast.StmtNode, sql string, args [
 // explainPrefix matches EXPLAIN variants the TiDB parser does not know
 // (FORMAT=TREE, ANALYZE, ...). The statement after the prefix is parsed and
 // rewritten on its own.
-var explainPrefix = regexp.MustCompile(`(?is)^\s*(EXPLAIN|DESCRIBE|DESC)(\s+ANALYZE)?(\s+FORMAT\s*=\s*['"]?\w+['"]?)?\s+`)
+var explainPrefix = regexp.MustCompile(`(?is)^\s*(?:/\*.*?\*/\s*)*(EXPLAIN|DESCRIBE|DESC)(\s+ANALYZE)?(\s+FORMAT\s*=\s*['"]?\w+['"]?)?\s+`)
 
 func (s *Session) explainVariant(sql string, args []any, binary bool) (*mysql.Result, bool, error) {
 	m := explainPrefix.FindString(sql)
@@ -1834,7 +1837,25 @@ func (s *Session) doSet(n *ast.SetStmt, sql string, args []any) (*mysql.Result, 
 			return nil, err
 		}
 	}
-	r, err := s.passthrough(sql, args, false)
+	var r *mysql.Result
+	var err error
+	if x := s.ctx(); s.touchesManaged(x, n) {
+		// SET @v = (SELECT ... FROM <branched table>): the subquery must see
+		// the session's branch, not the physical rows of every branch.
+		if args != nil {
+			return nil, rewrite.Unsupported("SET with parameters reading a branched table")
+		}
+		if _, err := x.Rewrite(n); err != nil {
+			return nil, err
+		}
+		out, err := x.Restore(n)
+		if err != nil {
+			return nil, err
+		}
+		r, err = s.exec(out, false)
+	} else {
+		r, err = s.passthrough(sql, args, false)
+	}
 	if err != nil {
 		return nil, err
 	}

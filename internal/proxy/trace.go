@@ -192,6 +192,16 @@ func (s *Session) traceRoute(sql string) (traced bool, err error) {
 	return true, s.traceBind(tc, role)
 }
 
+// traceSensitive reports whether a query must go through statement routing:
+// the session is bound to a trace, or the query carries trace context.
+func (s *Session) traceSensitive(query string) bool {
+	if s.tr != nil && s.tr.gate != nil {
+		return true
+	}
+	tc, err := parseTraceContext(query)
+	return tc != nil || err != nil
+}
+
 // traceHome puts an untraced statement back on the session's own branch.
 func (s *Session) traceHome() error {
 	if s.tr == nil || s.tr.home == nil || s.branch == s.tr.home {
@@ -642,19 +652,27 @@ func (s *Session) legacyExec(sql string, args []any, binary bool) (*mysql.Result
 	return r, nil
 }
 
+// traceCheck aborts the local transaction (and confirms the trace's abort)
+// if an abort was requested meanwhile, before a commit is acknowledged.
+func (s *Session) traceCheck() error {
+	reason, err := s.tr.gate.Check()
+	if err != nil {
+		return s.traceAbort("checking the trace before commit: " + err.Error())
+	}
+	if reason != "" {
+		return s.traceAbort(reason)
+	}
+	return nil
+}
+
 // legacyCommit commits the participant's local transaction in the reference
-// and then the target workspace. An in-doubt mark makes a crash between the
-// two commits abort the trace.
+// and then the target workspace. The gate is still held: a crash between the
+// two commits leaves the participant's MarkStopped request, which aborts the
+// trace.
 func (s *Session) legacyCommit(sql string) (*mysql.Result, error) {
 	sh := s.tr.shadow
-	var mark int64
-	err := s.p.withSide(func(c *client.Conn) error {
-		var err error
-		mark, err = trace.MarkInDoubt(c, s.p.cat, s.tr.gate.Trace.PK, s.participant())
-		return err
-	})
-	if err != nil {
-		return nil, s.traceAbort("recording the commit: " + err.Error())
+	if err := s.traceCheck(); err != nil {
+		return nil, err
 	}
 	_, errL := sh.handle(sql, nil, false)
 	if err := TestHook("legacy.between-commits"); err != nil {
@@ -664,9 +682,6 @@ func (s *Session) legacyCommit(sql string) (*mysql.Result, error) {
 	r, errT := s.handle0(sql, nil, false)
 	if errL != nil || errT != nil {
 		return nil, s.traceAbort(fmt.Sprintf("commit failed in one workspace (reference: %s, target: %s)", errText(errL), errText(errT)))
-	}
-	if err := s.p.withSide(func(c *client.Conn) error { return trace.ClearInDoubt(c, s.p.cat, mark) }); err != nil {
-		return nil, s.traceAbort("clearing the commit record: " + err.Error())
 	}
 	return r, nil
 }
@@ -1184,6 +1199,11 @@ func (s *Session) tracedExec(sql string, args []any, binary bool) (*mysql.Result
 	}
 	if why := s.traceAdmit(s.ctx(), st, false); why != "" {
 		return nil, s.traceAbort("unsupported in a trace: " + why)
+	}
+	if _, ok := st.(*ast.CommitStmt); ok {
+		if err := s.traceCheck(); err != nil {
+			return nil, err
+		}
 	}
 	return s.handleRetry(sql, args, binary)
 }

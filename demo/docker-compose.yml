@@ -1,0 +1,101 @@
+# Trace-scoped branching demo (docs/TRACE_ARCHITECTURE.md, scenarios A-L).
+# Run everything with:  scripts/trace-demo.sh
+#
+# Services and their database users (trace roles are proxy configuration):
+#   hotel          user hotel           aware
+#   pricing        user pricing         aware
+#   room           user room            legacy
+#   hotel-legacy   user hotel_legacy    legacy   (scenario L: before migration)
+#   pricing-legacy user pricing_legacy  legacy   (scenario L)
+#   room-aware     user room_aware      aware    (scenario L: after migration)
+name: bmdemo
+
+x-image: &image
+  image: bmdemo:local
+  build: { context: .., dockerfile: demo/Dockerfile }
+
+x-service: &service
+  <<: *image
+  entrypoint: ["/usr/local/bin/bmdemo", "service"]
+  depends_on: [proxy]
+
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: app
+    command: ["--skip-log-bin"]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-proot"]
+      interval: 2s
+      timeout: 5s
+      retries: 90
+
+  proxy:
+    <<: *image
+    entrypoint: ["/usr/local/bin/branchmysql", "-trace-lock-wait", "5"]
+    depends_on:
+      mysql: { condition: service_healthy }
+    environment:
+      BM_BACKEND: mysql:3306
+      BM_BACKEND_USER: root
+      BM_BACKEND_PASSWORD: root
+      BM_DB: app
+      BM_USERS: app:app,hotel:hotel,pricing:pricing,room:room,hotel_legacy:hotel,pricing_legacy:pricing,room_aware:room
+      BM_TRACE_ROLES: hotel=aware,pricing=aware,room=legacy,hotel_legacy=legacy,pricing_legacy=legacy,room_aware=aware
+    ports: ["127.0.0.1:13307:3307"]
+
+  coordinator:
+    <<: *image
+    # Exits at an armed crash point (scenario J); the restart policy brings
+    # it back and its recovery loop finishes the interrupted trace.
+    entrypoint: ["/usr/local/bin/bmcoord", "-backend", "mysql:3306", "-backend-password", "root", "-db", "app",
+                 "-lock-wait", "5", "-recover-every", "1s", "-recover-stale", "2s", "-debug-faults"]
+    restart: unless-stopped
+    depends_on:
+      mysql: { condition: service_healthy }
+    ports: ["127.0.0.1:18090:8090"]
+
+  hotel:
+    <<: *service
+    environment: { SERVICE: hotel, DSN: "hotel:hotel@tcp(proxy:3307)/app" }
+  pricing:
+    <<: *service
+    environment: { SERVICE: pricing, DSN: "pricing:pricing@tcp(proxy:3307)/app" }
+  room:
+    <<: *service
+    environment: { SERVICE: room, DSN: "room:room@tcp(proxy:3307)/app" }
+  hotel-legacy:
+    <<: *service
+    environment: { SERVICE: hotel, DSN: "hotel_legacy:hotel@tcp(proxy:3307)/app" }
+  pricing-legacy:
+    <<: *service
+    environment: { SERVICE: pricing, DSN: "pricing_legacy:pricing@tcp(proxy:3307)/app" }
+  room-aware:
+    <<: *service
+    environment: { SERVICE: room, DSN: "room_aware:room@tcp(proxy:3307)/app" }
+
+  gateway:
+    <<: *image
+    entrypoint: ["/usr/local/bin/bmdemo", "gateway"]
+    environment:
+      COORD: http://coordinator:8090
+      HOTEL_AWARE: http://hotel:8080
+      HOTEL_LEGACY: http://hotel-legacy:8080
+      PRICING_AWARE: http://pricing:8080
+      PRICING_LEGACY: http://pricing-legacy:8080
+      ROOM_LEGACY: http://room:8080
+      ROOM_AWARE: http://room-aware:8080
+    depends_on: [coordinator, hotel, pricing, room, hotel-legacy, pricing-legacy, room-aware]
+    ports: ["127.0.0.1:18080:8080"]
+
+  runner:
+    <<: *image
+    entrypoint: ["/usr/local/bin/bmdemo", "runner"]
+    profiles: [runner]
+    environment:
+      GATEWAY: http://gateway:8080
+      COORD: http://coordinator:8090
+      PROXY: proxy:3307
+    depends_on: [gateway]

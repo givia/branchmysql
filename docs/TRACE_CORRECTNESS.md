@@ -144,8 +144,26 @@ ACTIVE ──prepare──▶ PREPARING ──publish──▶ COMMITTED
   and reports COMMITTED.
 * Every transition is idempotent: repeating a finalization returns the
   terminal state already reached.
+* **Crash guards.** Before a participant waits for the trace lock, it commits
+  an abort request marked `stopped`, and then deletes it inside its hold
+  (uncommitted). It therefore keeps the guard row locked for as long as it
+  lives. Ending the local transaction commits the deletion. If the
+  participant dies, the hold rolls back and the guard is back, unlocked.
+  Every reader holding the trace lock reads guards with `SKIP LOCKED` and
+  treats an unlocked one as a pending abort. A participant failure that the
+  application swallowed therefore still prevents publication (I10).
+* **Late arrival.** An operation that arrives while the trace is PREPARING is
+  refused and files an abort request: the trace must not commit without an
+  operation its gateway believed was part of it. If publication won the race,
+  the participant is told the trace is COMMITTED.
+* **Commit acknowledgement.** Before acknowledging a local `COMMIT`, the
+  participant checks, under its hold, for abort requests. A commit is not
+  reported as successful in a trace that is already aborted. A local commit
+  is still provisional: the coordinator's finalization result is the outcome
+  of the trace.
 * Recovery (on coordinator start and periodically): ACTIVE traces past their
-  expiry are aborted; PREPARING traces older than the recovery delay are
+  expiry are aborted; ACTIVE traces with an abort request or a dead guard are
+  settled under the lock; PREPARING traces older than the recovery delay are
   published (or aborted if the head moved), exactly as an interrupted
   finalization would have continued; terminal traces with workspaces left
   are cleaned.

@@ -162,7 +162,7 @@ func (g gen) read() Stmt {
 
 func (g gen) write() Stmt {
 	var s string
-	switch g.r.Intn(13) {
+	switch g.r.Intn(16) {
 	case 0:
 		s = fmt.Sprintf("UPDATE rooms SET price = price + %d WHERE room_id = %d", g.n(1, 3)*5, g.room())
 	case 1:
@@ -185,6 +185,14 @@ func (g gen) write() Stmt {
 		s = fmt.Sprintf("UPDATE rooms SET price = %d WHERE room_id = %d", g.price(), g.room())
 	case 11:
 		s = fmt.Sprintf("INSERT INTO notes VALUES (%d, %d, '%s')", g.n(1, 5), g.hotel(), g.pick("a", "b"))
+	case 13:
+		// Notes differ between branches by id only (inserted with ids 1-5
+		// and texts a/b): identity-only differences.
+		s = fmt.Sprintf("UPDATE notes SET txt = 'c' WHERE txt = '%s'", g.pick("a", "b"))
+	case 14:
+		s = fmt.Sprintf("DELETE FROM notes WHERE hotel_id = %d AND txt = '%s'", g.hotel(), g.pick("a", "b"))
+	case 15:
+		s = fmt.Sprintf("UPDATE notes SET hotel_id = %d WHERE txt = 'a' AND hotel_id IS NOT NULL", g.hotel())
 	default:
 		s = fmt.Sprintf("UPDATE hotels SET name = '%s' WHERE price > %d", g.pick("X", "Y"), g.price()+20)
 	}

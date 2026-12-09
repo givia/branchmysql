@@ -143,6 +143,10 @@ func Bootstrap(conn *client.Conn, cat *catalog.Catalog) error {
 			id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
 			trace BIGINT NOT NULL,
 			reason VARCHAR(2000) NOT NULL,
+			-- 1: a participant's crash guard (MarkStopped). It means "abort"
+			-- only when read under the trace lock: its live holder deletes
+			-- it inside its own hold.
+			stopped TINYINT NOT NULL DEFAULT 0,
 			created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
 			KEY trace_idx (trace)
 		) ENGINE=InnoDB`,
@@ -227,27 +231,68 @@ func scanTrace(r *mysql.Result) *Trace {
 	return t
 }
 
-// abortRequest returns the first abort request's reason ("" if none). With
-// lock, the read is a locking read that also blocks new requests until the
-// transaction ends.
-func abortRequest(conn *client.Conn, cat *catalog.Catalog, pk int64, lock bool) (string, error) {
-	sql := fmt.Sprintf("SELECT reason FROM %s WHERE trace = %d ORDER BY id", cat.T(AbortsTable), pk)
-	if lock {
+// requestsOnly returns the first explicit abort request's reason ("" if
+// none), without locks and without crash guards: what a reader that does not
+// hold the trace lock may conclude (a live participant's guard is visible).
+func requestsOnly(conn *client.Conn, cat *catalog.Catalog, pk int64) (string, error) {
+	r, err := conn.Execute(fmt.Sprintf("SELECT reason FROM %s WHERE trace = %d AND stopped = 0 ORDER BY id LIMIT 1", cat.T(AbortsTable), pk))
+	if err != nil || r.RowNumber() == 0 {
+		return "", err
+	}
+	s, _ := r.GetString(0, 0)
+	return s, nil
+}
+
+// pendingAbort returns the reason of the first pending abort ("" if none)
+// as seen by a holder of the trace lock: explicit abort requests, and crash
+// guards of participants that are gone. A live participant keeps its guard
+// row locked, so guards are read with SKIP LOCKED. With lockRequests the
+// read of requests is a locking read (under REPEATABLE READ it also locks
+// the gap, so a concurrent request waits until the transaction ends).
+func pendingAbort(conn *client.Conn, cat *catalog.Catalog, pk int64, lockRequests bool) (string, error) {
+	sql := fmt.Sprintf("SELECT reason FROM %s WHERE trace = %d AND stopped = 0 ORDER BY id", cat.T(AbortsTable), pk)
+	if lockRequests {
 		sql += " FOR SHARE"
 	}
 	r, err := conn.Execute(sql)
 	if err != nil {
 		return "", err
 	}
-	if r.RowNumber() == 0 {
-		return "", nil
+	if r.RowNumber() > 0 {
+		s, _ := r.GetString(0, 0)
+		if s == "" {
+			s = "aborted"
+		}
+		return s, nil
 	}
-	s, _ := r.GetString(0, 0)
-	if s == "" {
-		s = "aborted"
-	}
-	return s, nil
+	return deadGuard(conn, cat, pk)
 }
+
+// deadGuard returns the reason of a crash guard whose owner is gone. A guard
+// is unlocked for two round trips right after its owner inserted it (before
+// the owner's hold locks it): an unlocked guard counts only if it is still
+// unlocked a moment later.
+func deadGuard(conn *client.Conn, cat *catalog.Catalog, pk int64) (string, error) {
+	q := fmt.Sprintf("SELECT reason FROM %s WHERE trace = %d AND stopped = 1 ORDER BY id LIMIT 1 FOR SHARE SKIP LOCKED", cat.T(AbortsTable), pk)
+	var reason string
+	for i := 0; i < 2; i++ {
+		r, err := conn.Execute(q)
+		if err != nil {
+			return "", err
+		}
+		if r.RowNumber() == 0 {
+			return "", nil
+		}
+		reason, _ = r.GetString(0, 0)
+		if i == 0 {
+			time.Sleep(GuardGrace)
+		}
+	}
+	return reason, nil
+}
+
+// GuardGrace is how long an unlocked crash guard may be young.
+var GuardGrace = 50 * time.Millisecond
 
 // Coordinator creates and finalizes traces.
 type Coordinator struct {
@@ -366,10 +411,48 @@ func (c *Coordinator) Get(conn *client.Conn, traceID string) (*Trace, error) {
 	if t == nil {
 		return nil, nil
 	}
-	if t.AbortPending, err = abortRequest(conn, c.Cat, t.PK, false); err != nil {
+	if t.AbortPending, err = requestsOnly(conn, c.Cat, t.PK); err != nil {
 		return nil, err
 	}
 	return t, nil
+}
+
+// settle aborts an ACTIVE trace under its lock if an abort request (crash
+// guards included: under the lock a remaining guard's holder is gone) is
+// pending.
+func (c *Coordinator) settle(conn *client.Conn, traceID string) error {
+	if err := c.lockWait(conn); err != nil {
+		return err
+	}
+	if err := begin(conn); err != nil {
+		return err
+	}
+	r, err := conn.Execute(fmt.Sprintf("SELECT %s FROM %s WHERE trace_id = %s FOR UPDATE", traceCols, c.Cat.T(TracesTable), q(traceID)))
+	if err != nil {
+		rollback(conn)
+		if isLockTimeout(err) {
+			return nil // a participant is running; try again later
+		}
+		return err
+	}
+	t := scanTrace(r)
+	if t == nil || t.State != Active {
+		rollback(conn)
+		return nil
+	}
+	reason, err := pendingAbort(conn, c.Cat, t.PK, true)
+	if err != nil {
+		rollback(conn)
+		return err
+	}
+	if reason != "" {
+		if err := setAborted(conn, c.Cat, t.PK, reason); err != nil {
+			rollback(conn)
+			return err
+		}
+	}
+	_, err = conn.Execute("COMMIT")
+	return err
 }
 
 // RequestAbort invalidates a trace without waiting for its lock. It returns
@@ -482,7 +565,7 @@ func (c *Coordinator) prepare(conn *client.Conn, traceID string) (*Trace, error)
 		}
 		return c.Get(conn, traceID)
 	}
-	reason, err := abortRequest(conn, c.Cat, t.PK, true)
+	reason, err := pendingAbort(conn, c.Cat, t.PK, true)
 	if err != nil {
 		rollback(conn)
 		return nil, err
@@ -554,7 +637,7 @@ func (c *Coordinator) Publish(conn *client.Conn, traceID string) (*Trace, error)
 	if _, err := conn.Execute("SAVEPOINT _bm_publish"); err != nil {
 		return fail(err)
 	}
-	reason, err := abortRequest(conn, c.Cat, t.PK, true)
+	reason, err := pendingAbort(conn, c.Cat, t.PK, true)
 	if err != nil {
 		return fail(err)
 	}
@@ -710,10 +793,11 @@ func (c *Coordinator) Cleanup(conn *client.Conn, traceID string) error {
 // changed.
 func (c *Coordinator) Recover(conn *client.Conn, stale time.Duration) ([]string, error) {
 	r, err := conn.Execute(fmt.Sprintf(`SELECT trace_id, state FROM %s WHERE
-		(state = 'ACTIVE' AND (expires_at < NOW(6) OR EXISTS (SELECT 1 FROM %s a WHERE a.trace = %s.id)))
+		(state = 'ACTIVE' AND (expires_at < NOW(6) OR EXISTS (SELECT 1 FROM %s a WHERE a.trace = %s.id
+			AND (a.stopped = 0 OR a.created_at < NOW(6) - INTERVAL %d MICROSECOND))))
 		OR (state = 'PREPARING' AND prepared_at < NOW(6) - INTERVAL %d MICROSECOND)
 		OR (state IN ('COMMITTED', 'ABORTED') AND cleaned_at IS NULL)
-		ORDER BY id`, c.Cat.T(TracesTable), c.Cat.T(AbortsTable), c.Cat.T(TracesTable), stale.Microseconds()))
+		ORDER BY id`, c.Cat.T(TracesTable), c.Cat.T(AbortsTable), c.Cat.T(TracesTable), stale.Microseconds(), stale.Microseconds()))
 	if err != nil {
 		return nil, err
 	}
@@ -728,7 +812,16 @@ func (c *Coordinator) Recover(conn *client.Conn, stale time.Duration) ([]string,
 	for _, it := range items {
 		switch it.state {
 		case Active:
-			if _, err := c.Abort(conn, it.id, "trace expired"); err != nil {
+			t, err := c.Get(conn, it.id)
+			if err != nil {
+				return changed, err
+			}
+			if t != nil && t.Expired {
+				_, err = c.Abort(conn, it.id, "trace expired")
+			} else {
+				err = c.settle(conn, it.id)
+			}
+			if err != nil {
 				return changed, err
 			}
 		case Preparing:
@@ -771,6 +864,14 @@ func (e *GateError) Error() string { return e.Msg }
 
 // Acquire locks the trace for one local transaction of a participant and
 // checks its capability token and state. lockWait bounds the wait (seconds).
+//
+// Before waiting for the lock it records a crash guard: a committed abort
+// request (stopped = 1) that its own hold deletes (uncommitted, so the
+// participant keeps the guard row locked while it lives). Release commits the
+// deletion. If the participant dies at any point after the guard exists, the
+// hold rolls back, the guard is back and unlocked, and the trace can no
+// longer commit: the participant's client saw a failure and may have
+// swallowed it.
 func Acquire(conn *client.Conn, cat *catalog.Catalog, traceID, token, participant, role string, lockWait int) (*Gate, error) {
 	if lockWait <= 0 {
 		lockWait = 10
@@ -778,31 +879,72 @@ func Acquire(conn *client.Conn, cat *catalog.Catalog, traceID, token, participan
 	if _, err := conn.Execute(fmt.Sprintf("SET SESSION innodb_lock_wait_timeout = %d", lockWait)); err != nil {
 		return nil, err
 	}
-	if err := begin(conn); err != nil {
+	// Identify the trace (no lock).
+	r, err := conn.Execute(fmt.Sprintf("SELECT %s FROM %s WHERE trace_id = %s", traceCols, cat.T(TracesTable), q(traceID)))
+	if err != nil {
 		return nil, err
 	}
-	r, err := conn.Execute(fmt.Sprintf("SELECT %s FROM %s WHERE trace_id = %s FOR UPDATE", traceCols, cat.T(TracesTable), q(traceID)))
+	t0 := scanTrace(r)
+	if t0 == nil || t0.tokenSHA != TokenSHA(token) {
+		return nil, &GateError{mysql.ER_ACCESS_DENIED_ERROR, "BranchMySQL: unknown trace or invalid trace token"}
+	}
+	c := &Coordinator{Cat: cat}
+	switch t0.State {
+	case Preparing:
+		return nil, lateArrival(conn, c, traceID, participant)
+	case Committed, Aborted:
+		return nil, &GateError{ErrTraceInactive, fmt.Sprintf("BranchMySQL: trace %s is %s", traceID, t0.State)}
+	}
+	// The crash guard.
+	if _, err := conn.Execute(fmt.Sprintf("INSERT INTO %s (trace, reason, stopped) VALUES (%d, %s, 1)", cat.T(AbortsTable), t0.PK,
+		q(truncate(participant+": stopped during a local transaction of the trace (crash or lost connection)")))); err != nil {
+		return nil, err
+	}
+	r, err = conn.Execute("SELECT LAST_INSERT_ID()")
+	if err != nil {
+		return nil, err
+	}
+	guard, _ := r.GetInt(0, 0)
+	if err := hook("acquire.after-guard"); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	if _, err := conn.Execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
+		return nil, err
+	}
+	if _, err := conn.Execute("BEGIN"); err != nil {
+		return nil, err
+	}
+	if _, err := conn.Execute(fmt.Sprintf("DELETE FROM %s WHERE id = %d", cat.T(AbortsTable), guard)); err != nil {
+		rollback(conn)
+		return nil, err
+	}
+	r, err = conn.Execute(fmt.Sprintf("SELECT %s FROM %s WHERE id = %d FOR UPDATE", traceCols, cat.T(TracesTable), t0.PK))
 	if err != nil {
 		rollback(conn)
 		if isLockTimeout(err) {
 			// Another local transaction of the trace (or finalization)
 			// holds the lock too long: the trace cannot proceed safely.
-			c := &Coordinator{Cat: cat}
 			_, _ = c.RequestAbort(conn, traceID, fmt.Sprintf("participant %s timed out waiting for the trace lock", participant))
 			return nil, &GateError{ErrTraceAborted, fmt.Sprintf("BranchMySQL: trace %s aborted: timed out waiting for the trace lock (another local transaction of the trace is open)", traceID)}
 		}
 		return nil, err
 	}
 	t := scanTrace(r)
-	if t == nil || t.tokenSHA != TokenSHA(token) {
-		rollback(conn)
-		return nil, &GateError{mysql.ER_ACCESS_DENIED_ERROR, "BranchMySQL: unknown trace or invalid trace token"}
+	if err := hook("acquire.after-lock"); err != nil {
+		conn.Close()
+		return nil, err
 	}
-	if t.State != Active {
+	switch t.State {
+	case Preparing:
 		rollback(conn)
+		return nil, lateArrival(conn, c, traceID, participant)
+	case Committed, Aborted:
+		rollback(conn)
+		_, _ = conn.Execute(fmt.Sprintf("DELETE FROM %s WHERE id = %d", cat.T(AbortsTable), guard))
 		return nil, &GateError{ErrTraceInactive, fmt.Sprintf("BranchMySQL: trace %s is %s", traceID, t.State)}
 	}
-	if t.AbortPending, err = abortRequest(conn, cat, t.PK, false); err != nil {
+	if t.AbortPending, err = pendingAbort(conn, cat, t.PK, false); err != nil {
 		rollback(conn)
 		return nil, err
 	}
@@ -821,6 +963,20 @@ func Acquire(conn *client.Conn, cat *catalog.Catalog, traceID, token, participan
 		return nil, err
 	}
 	return g, nil
+}
+
+// lateArrival handles an operation that arrives while its trace is being
+// finalized: it cannot be part of the trace, so the trace must not commit
+// without it. If publication won the race, the trace is reported COMMITTED.
+func lateArrival(conn *client.Conn, c *Coordinator, traceID, participant string) error {
+	t, err := c.RequestAbort(conn, traceID, fmt.Sprintf("participant %s sent an operation while the trace was being finalized", participant))
+	if err != nil {
+		return err
+	}
+	if t != nil && t.State == Committed {
+		return &GateError{ErrTraceInactive, fmt.Sprintf("BranchMySQL: trace %s is %s", traceID, t.State)}
+	}
+	return &GateError{ErrTraceAborted, fmt.Sprintf("BranchMySQL: trace %s aborted: an operation arrived during finalization", traceID)}
 }
 
 // Release ends the hold (the local transaction ended).
@@ -844,25 +1000,11 @@ func (g *Gate) Abort(reason string) error {
 	return err
 }
 
-// MarkInDoubt records, before a participant commits the same local
-// transaction in two workspaces, that the trace is aborted unless the mark
-// is cleared: a crash between the two commits then leaves the workspaces
-// diverged but the trace unable to publish. It runs on an autocommit
-// connection and returns the mark's id.
-func MarkInDoubt(conn *client.Conn, cat *catalog.Catalog, pk int64, who string) (int64, error) {
-	if _, err := conn.Execute(fmt.Sprintf("INSERT INTO %s (trace, reason) VALUES (%d, %s)", cat.T(AbortsTable), pk,
-		q(truncate(who+": crashed between committing the legacy reference and the target workspace")))); err != nil {
-		return 0, err
-	}
-	r, err := conn.Execute("SELECT LAST_INSERT_ID()")
-	if err != nil {
-		return 0, err
-	}
-	return r.GetInt(0, 0)
-}
-
-// ClearInDoubt removes a mark once both commits succeeded.
-func ClearInDoubt(conn *client.Conn, cat *catalog.Catalog, id int64) error {
-	_, err := conn.Execute(fmt.Sprintf("DELETE FROM %s WHERE id = %d", cat.T(AbortsTable), id))
-	return err
+// Check returns the reason of a pending abort request ("" if none), read
+// under the hold. A participant calls it before acknowledging a commit, so
+// that a local commit is not reported as successful in an aborted trace.
+// (The acknowledgement stays provisional: only finalization's result is
+// authoritative.)
+func (g *Gate) Check() (string, error) {
+	return pendingAbort(g.conn, g.cat, g.Trace.PK, true)
 }

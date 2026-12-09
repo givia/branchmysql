@@ -56,12 +56,16 @@ func newEnv(t testing.TB, name string, opts rewrite.Options, schema []string, ma
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer root.Close()
 	mustExec(t, root, "DROP DATABASE IF EXISTS "+name)
 	mustExec(t, root, "CREATE DATABASE "+name)
 	cfg.DBName = name
 	be, err := sql.Open("mysql", cfg.FormatDSN())
 	if err != nil {
 		t.Fatal(err)
+	}
+	if c, ok := t.(*testing.T); ok {
+		c.Cleanup(func() { be.Close() })
 	}
 	for _, s := range schema {
 		mustExec(t, be, s)

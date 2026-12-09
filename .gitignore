@@ -2,3 +2,4 @@
 test/mtr/results/
 *.reject
 .scratch/
+__pycache__/

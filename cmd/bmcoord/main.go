@@ -31,6 +31,7 @@ type server struct {
 	addr, user, pass, db string
 	coord                *trace.Coordinator
 	pool                 chan *client.Conn
+	faults               bool
 }
 
 func (s *server) conn() (*client.Conn, error) {
@@ -102,6 +103,21 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(path, "/")
 	if parts[0] == "healthz" {
 		reply(w, 200, map[string]string{"ok": "yes"})
+		return
+	}
+	if parts[0] == "debug" && len(parts) == 2 && parts[1] == "crash" && s.faults && r.Method == http.MethodPost {
+		var req struct {
+			Point string `json:"point"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		trace.Hooks = func(point string) error {
+			if point == req.Point {
+				log.Printf("debug: crashing at %s", point)
+				os.Exit(3)
+			}
+			return nil
+		}
+		reply(w, 200, map[string]string{"armed": req.Point})
 		return
 	}
 	if parts[0] != "traces" {
@@ -213,10 +229,11 @@ func main() {
 	lockWait := flag.Int("lock-wait", 10, "seconds finalization waits for a running participant")
 	recoverEvery := flag.Duration("recover-every", 5*time.Second, "recovery interval")
 	stale := flag.Duration("recover-stale", 30*time.Second, "a PREPARING trace older than this is resumed by recovery")
+	faults := flag.Bool("debug-faults", env("BMC_DEBUG_FAULTS", "") != "", "TESTING ONLY: enable POST /debug/crash {\"point\": ...}, which makes the process exit at that point")
 	flag.Parse()
 
 	cat := catalog.New(*db, *root, *metaDB)
-	s := &server{addr: *backend, user: *user, pass: *pass, db: *db, coord: &trace.Coordinator{Cat: cat, LockWait: *lockWait}, pool: make(chan *client.Conn, 16)}
+	s := &server{addr: *backend, user: *user, pass: *pass, db: *db, coord: &trace.Coordinator{Cat: cat, LockWait: *lockWait}, pool: make(chan *client.Conn, 16), faults: *faults}
 	for {
 		c, err := s.conn()
 		if err == nil {
