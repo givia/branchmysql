@@ -254,6 +254,10 @@ func TestDistBench(t *testing.T) {
 	// --- Recovery ---------------------------------------------------------
 	rec := map[string]any{}
 	for _, k := range []int{10, 50} {
+		// Settle everything earlier sections left (lagging resolution and
+		// cleanup) so that only the k crashed traces are recovered below.
+		_, err := c.Coord.Recover(ctx, 0)
+		must(t, err)
 		var gids []string
 		for i := 0; i < k; i++ {
 			tr, _ := c.Begin(fmt.Sprintf("w%d", i%16))
@@ -271,13 +275,26 @@ func TestDistBench(t *testing.T) {
 		t0 := time.Now()
 		ids, err := c.Coord.Recover(ctx, 0)
 		must(t, err)
-		rec[fmt.Sprintf("%d prepared, undecided traces", k)] = map[string]any{"ms": ms(time.Since(t0)), "recovered": len(ids)}
+		elapsed := time.Since(t0)
+		// Traces share the 16 branches: a trace prepared after an
+		// undecided one on the same branch was refused at prepare
+		// (first committer wins) and recovery aborts it.
+		committed, aborted := 0, 0
 		for _, g := range gids {
 			st, _ := c.Coord.Status(ctx, g)
-			if st == nil || st.State != dtrace.Committed {
-				t.Fatalf("trace %s after recovery: %+v", g, st)
+			switch {
+			case st != nil && st.State == dtrace.Committed:
+				committed++
+			case st != nil && st.State == dtrace.Aborted:
+				aborted++
+			default:
+				t.Fatalf("trace %s undecided after recovery: %+v", g, st)
 			}
 		}
+		if want := min(k, 16); committed != want {
+			t.Fatalf("%d traces: %d committed after recovery, want %d", k, committed, want)
+		}
+		rec[fmt.Sprintf("%d prepared, undecided traces", k)] = map[string]any{"ms": ms(elapsed), "recovered": len(ids), "committed": committed, "aborted": aborted}
 	}
 	out["recovery"] = rec
 	t.Logf("recovery: %v", rec)
@@ -308,6 +325,6 @@ func TestDistBench(t *testing.T) {
 
 	if p := os.Getenv("DIST_REPORT"); p != "" {
 		b, _ := json.MarshalIndent(out, "", " ")
-		must(t, os.WriteFile(p, b, 0o644))
+		must(t, os.WriteFile(reportPath(p), b, 0o644))
 	}
 }

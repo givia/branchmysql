@@ -479,7 +479,9 @@ func TestDistDifferential(t *testing.T) {
 	if p := os.Getenv("DIST_REPORT"); p != "" {
 		b, _ := json.MarshalIndent(map[string]any{"variant": vname, "cases": cases, "seed": seed, "seconds": time.Since(start).Seconds(),
 			"stats": total, "discrepancies": all, "classes": classes}, "", "  ")
-		_ = os.WriteFile(p, b, 0o644)
+		if err := os.WriteFile(reportPath(p), b, 0o644); err != nil {
+			t.Errorf("report: %v", err)
+		}
 	}
 	if len(all) > 0 {
 		t.Fatalf("%d discrepancies", len(all))

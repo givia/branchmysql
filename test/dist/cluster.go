@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -433,4 +434,13 @@ type connQ struct{ c *sql.Conn }
 
 func (q connQ) Query(s string, a ...any) (*sql.Rows, error) {
 	return q.c.QueryContext(context.Background(), s, a...)
+}
+
+// reportPath resolves a relative DIST_REPORT path against the repository
+// root (go test runs in the package directory).
+func reportPath(p string) string {
+	if filepath.IsAbs(p) {
+		return p
+	}
+	return filepath.Join("..", "..", p)
 }
