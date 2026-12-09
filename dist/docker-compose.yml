@@ -36,3 +36,98 @@ services:
   mysql-oracle:
     <<: *mysql
     ports: ["127.0.0.1:13415:3306"]
+
+  # ---- stack profile ------------------------------------------------------
+  # One proxy per database, each also serving its participant API on :8091.
+  proxy-a: &proxy
+    profiles: [stack]
+    image: bmddemo:local
+    build: { context: .., dockerfile: dist/Dockerfile }
+    entrypoint: ["/usr/local/bin/branchmysql", "-trace-lock-wait", "5"]
+    restart: unless-stopped
+    depends_on:
+      mysql-a: { condition: service_healthy }
+    environment: &proxyenv
+      BM_BACKEND: mysql-a:3306
+      BM_BACKEND_USER: root
+      BM_BACKEND_PASSWORD: root
+      BM_DB: app
+      BM_USERS: app:app,svc:svc
+      BM_TRACE_ROLES: svc=aware
+      BM_DIST_NAME: a
+      BM_DIST_COORD: http://coordinator:8090
+    ports: ["127.0.0.1:13421:3307"]
+  proxy-b:
+    <<: *proxy
+    depends_on:
+      mysql-b: { condition: service_healthy }
+    environment:
+      <<: *proxyenv
+      BM_BACKEND: mysql-b:3306
+      BM_DIST_NAME: b
+    ports: ["127.0.0.1:13422:3307"]
+  proxy-c:
+    <<: *proxy
+    depends_on:
+      mysql-c: { condition: service_healthy }
+    environment:
+      <<: *proxyenv
+      BM_BACKEND: mysql-c:3306
+      BM_DIST_NAME: c
+    ports: ["127.0.0.1:13423:3307"]
+
+  # The coordinator keeps no state of its own: everything is in mysql-coord.
+  # BM_DEBUG_CRASH_AT makes it exit once at a protocol point; the restart
+  # policy brings it back and its recovery loop finishes the trace.
+  coordinator:
+    profiles: [stack]
+    image: bmddemo:local
+    entrypoint: ["/usr/local/bin/bmdcoord", "-lock-wait", "5", "-recover-every", "1s", "-recover-stale", "3s"]
+    restart: unless-stopped
+    depends_on:
+      mysql-coord: { condition: service_healthy }
+    environment:
+      BM_STORE: mysql-coord:3306
+      BM_STORE_PASSWORD: root
+      BM_STORE_DB: bmcoord
+      BM_PARTICIPANTS: a=http://proxy-a:8091,b=http://proxy-b:8091,c=http://proxy-c:8091
+      BM_DEBUG_CRASH_AT: ${BM_DEBUG_CRASH_AT:-}
+    ports: ["127.0.0.1:13490:8090"]
+
+  # Services know nothing about branches: they propagate trace context.
+  hotel: &svc
+    profiles: [stack]
+    image: bmddemo:local
+    entrypoint: ["/usr/local/bin/bmddemo", "service"]
+    restart: unless-stopped
+    depends_on: [proxy-a]
+    environment: { SERVICE: hotel, DSN: "svc:svc@tcp(proxy-a:3307)/app" }
+  pricing:
+    <<: *svc
+    depends_on: [proxy-b]
+    environment: { SERVICE: pricing, DSN: "svc:svc@tcp(proxy-b:3307)/app" }
+  room:
+    <<: *svc
+    depends_on: [proxy-c]
+    environment: { SERVICE: room, DSN: "svc:svc@tcp(proxy-c:3307)/app" }
+  gateway:
+    <<: *svc
+    entrypoint: ["/usr/local/bin/bmddemo", "gateway"]
+    depends_on: [coordinator, hotel, pricing, room]
+    environment: { COORD: "http://coordinator:8090" }
+    ports: ["127.0.0.1:13480:8080"]
+
+  # docker compose run --rm runner <phase>
+  runner:
+    profiles: [tools]
+    image: bmddemo:local
+    entrypoint: ["/usr/local/bin/bmddemo", "runner"]
+    volumes: ["bmdist-runner:/run/bmd"]
+    environment:
+      HELD_FILE: /run/bmd/held
+      MYSQL_A: mysql-a:3306
+      MYSQL_B: mysql-b:3306
+      MYSQL_C: mysql-c:3306
+
+volumes:
+  bmdist-runner:

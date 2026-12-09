@@ -9,6 +9,6 @@ exec docker run --rm --network host \
   -v "$PWD":/src -w /src \
   -v bmysql-gomod:/go/pkg/mod -v bmysql-gocache:/root/.cache/go-build \
   -e BM_TEST_BACKEND -e BM_DIST_BACKENDS -e BM_DIST_COORD -e BM_DIST_ORACLE \
-  -e DIST_CASES -e DIST_SEED -e DIST_WORKERS -e DIST_REPORT -e DIST_VARIANT -e DIST_BENCH -e DIST_MUTANT \
+  -e DIST_CASES -e DIST_SEED -e DIST_WORKERS -e DIST_REPORT -e DIST_VARIANT -e DIST_BENCH -e DIST_MUTANT -e DIST_PREFIX \
   -e GOFLAGS -e CGO_ENABLED=0 \
   golang:1.26 go "$@"

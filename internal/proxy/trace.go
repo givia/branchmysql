@@ -1190,7 +1190,6 @@ func (s *Session) autoIncPlan(x *rewrite.Ctx, st ast.StmtNode, text string) (fun
 	}, ""
 }
 
-
 // tracedExec runs a statement of a bound trace.
 func (s *Session) tracedExec(sql string, args []any, binary bool) (*mysql.Result, error) {
 	defer s.traceRelease()

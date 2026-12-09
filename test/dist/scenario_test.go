@@ -11,7 +11,7 @@ import (
 
 func newCluster(t *testing.T) *Cluster {
 	t.Helper()
-	name := "dt_" + strings.ToLower(strings.NewReplacer("/", "_", "-", "_").Replace(t.Name()))
+	name := "dt_" + strings.ToLower(strings.NewReplacer("/", "_", "-", "_", ".", "_").Replace(t.Name()))
 	if len(name) > 48 {
 		name = name[:48]
 	}

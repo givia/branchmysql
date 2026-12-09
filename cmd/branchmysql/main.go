@@ -5,9 +5,12 @@ import (
 	"flag"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"strings"
+	"time"
 
+	"github.com/givia/branchmysql/internal/dtrace"
 	"github.com/givia/branchmysql/internal/proxy"
 	"github.com/givia/branchmysql/internal/rewrite"
 )
@@ -39,6 +42,9 @@ func main() {
 	traceRoles := flag.String("trace-roles", env("BM_TRACE_ROLES", ""), "trace roles of proxy users: user=aware|legacy[,...]")
 	traceRequired := flag.Bool("trace-required", env("BM_TRACE_REQUIRED", "") != "", "users with a trace role must send trace context with every statement")
 	traceLockWait := flag.Int("trace-lock-wait", 10, "seconds a traced statement waits for its trace's lock")
+	distName := flag.String("dist-name", env("BM_DIST_NAME", ""), "distributed mode: this database's name in the cluster")
+	distCoord := flag.String("dist-coord", env("BM_DIST_COORD", ""), "distributed mode: coordinator URL (http://host:8090)")
+	distListen := flag.String("dist-listen", env("BM_DIST_LISTEN", "0.0.0.0:8091"), "distributed mode: participant API address")
 	verbose := flag.Bool("v", env("BM_VERBOSE", "") != "", "log generated SQL")
 	flag.Parse()
 
@@ -62,9 +68,16 @@ func main() {
 		u, p, _ := strings.Cut(up, ":")
 		cfg.Users[u] = p
 	}
+	if *distName != "" {
+		cfg.Dist = &proxy.DistConfig{Name: *distName, Coord: &dtrace.CoordClient{Base: *distCoord, HTTP: &http.Client{Timeout: 30 * time.Second}}}
+	}
 	p, err := proxy.New(cfg)
 	if err != nil {
 		log.Fatal(err)
+	}
+	if *distName != "" {
+		go func() { log.Fatal(http.ListenAndServe(*distListen, dtrace.PartHandler(p.Participant()))) }()
+		log.Printf("participant %s: API on %s, coordinator %s", *distName, *distListen, *distCoord)
 	}
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {

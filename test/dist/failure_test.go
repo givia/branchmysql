@@ -223,15 +223,15 @@ func TestDistCoordinatorCrash(t *testing.T) {
 		point string
 		want  string // decision after recovery
 	}{
-		{"coord.freeze.before-commit", dtrace.Committed},  // still ACTIVE: finalize again
-		{"coord.after-freeze", dtrace.Committed},          // PREPARING: recovery prepares and decides
-		{"coord.after-prepare", dtrace.Committed},         // votes recorded, no decision
-		{"coord.decide.before-commit", dtrace.Committed},  // decision rolled back
-		{"coord.after-decide", dtrace.Committed},          // decided, nobody told
-		{"coord.after-resolve", dtrace.Committed},         // some participants resolved
+		{"coord.freeze.before-commit", dtrace.Committed},   // still ACTIVE: finalize again
+		{"coord.after-freeze", dtrace.Committed},           // PREPARING: recovery prepares and decides
+		{"coord.after-prepare", dtrace.Committed},          // votes recorded, no decision
+		{"coord.decide.before-commit", dtrace.Committed},   // decision rolled back
+		{"coord.after-decide", dtrace.Committed},           // decided, nobody told
+		{"coord.after-resolve", dtrace.Committed},          // some participants resolved
 		{"part.apply.after-first-table", dtrace.Committed}, // proxy dies during materialization
-		{"part.prepare.before-commit", dtrace.Aborted},    // participant dies while preparing (no vote)
-		{"part.cleanup.before-delete", dtrace.Committed},  // cleanup interrupted
+		{"part.prepare.before-commit", dtrace.Aborted},     // participant dies while preparing (no vote)
+		{"part.cleanup.before-delete", dtrace.Committed},   // cleanup interrupted
 	} {
 		t.Run(tc.point, func(t *testing.T) {
 			c := newCluster(t)
@@ -725,7 +725,15 @@ func TestDistAtomicVisibilityObservers(t *testing.T) {
 					continue
 				}
 				obs.Add(1)
-				if v[0] != v[1] || v[1] != v[2] || (o > 0 && v[0] < last) {
+				// Observer 0 reads latest state a, then b, then c: not one
+				// snapshot, but a decided commit is visible everywhere
+				// from then on, so later reads never show less.
+				// Snapshot observers must see all-or-nothing, monotonically.
+				partial := v[0] > v[1] || v[1] > v[2]
+				if o > 0 {
+					partial = v[0] != v[1] || v[1] != v[2] || v[0] < last
+				}
+				if partial {
 					bad.Add(1)
 					mu.Lock()
 					failures = append(failures, fmt.Sprintf("observer %d at %d: %v (last %d)", o, s, v, last))

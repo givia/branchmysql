@@ -22,15 +22,15 @@ import (
 
 // Discrepancy classes.
 const (
-	DDecision   = "decision"            // COMMITTED vs ABORTED differs
-	DSequence   = "sequence"            // g of a commit differs
-	DResult     = "result"              // an operation's results differ
-	DSnapshot   = "atomic-visibility"   // a snapshot read differs (partial or wrong state)
-	DLatest     = "latest-state"        // a latest read differs
-	DFinal      = "final-state"         // end state differs
-	DShared     = "shared-modified"     // root branch changed
-	DLeftover   = "leftover"            // unresolved sub-trace, reservation or workspace left
-	DHarness    = "harness"             // infrastructure error
+	DDecision = "decision"          // COMMITTED vs ABORTED differs
+	DSequence = "sequence"          // g of a commit differs
+	DResult   = "result"            // an operation's results differ
+	DSnapshot = "atomic-visibility" // a snapshot read differs (partial or wrong state)
+	DLatest   = "latest-state"      // a latest read differs
+	DFinal    = "final-state"       // end state differs
+	DShared   = "shared-modified"   // root branch changed
+	DLeftover = "leftover"          // unresolved sub-trace, reservation or workspace left
+	DHarness  = "harness"           // infrastructure error
 )
 
 type Discrepancy struct {
@@ -365,6 +365,7 @@ func (r *runner) Run(cs *Case) (ds []Discrepancy) {
 	}
 	// Free the case's branches (children first).
 	for _, b := range []string{n["f"], n["g"], n["base"]} {
+		r.c.ClosePools(b)
 		for _, db := range DBs {
 			if _, err := r.c.Pool(db, "app", "").Exec("BRANCH DELETE " + b); err != nil {
 				bad(len(cs.Steps), DHarness, "delete %s on %s: %v", b, db, err)

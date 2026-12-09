@@ -231,7 +231,7 @@ func (p *Participant) checkStore(clusterID string, w int64) error {
 
 type sub struct {
 	pk, target, ws, fork, snap, reserved, wsHead, g int64
-	gid, tokenSHA, state, reason                     string
+	gid, tokenSHA, state, reason                    string
 }
 
 const subCols = `id, gid, token_sha, target_branch, ws_branch, fork_rev, snap, state, reserved_rev, ws_head, gseq, IFNULL(reason, '')`

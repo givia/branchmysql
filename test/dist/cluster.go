@@ -92,6 +92,11 @@ type Cluster struct {
 // seed, starts one proxy per database and the coordinator, and branches the
 // tables. name must be unique among clusters running at the same time.
 func NewCluster(name string) (*Cluster, error) {
+	// DIST_PREFIX separates concurrent runs (e.g. mutation testing in a
+	// copy of the tree) on the same servers.
+	if pf := os.Getenv("DIST_PREFIX"); pf != "" {
+		name = pf + name
+	}
 	c := &Cluster{Name: name, Net: dtrace.NewNetwork(1), Proxies: map[string]*proxy.Proxy{}, addrs: map[string]string{},
 		lns: map[string]net.Listener{}, pools: map[string]*sql.DB{}, LockWait: 5, ResolveEvery: -1}
 	return c, c.start(true)
@@ -263,6 +268,19 @@ func (c *Cluster) Pool(db, usr, branch string) *sql.DB {
 	p.SetMaxIdleConns(8)
 	c.pools[key] = p
 	return p
+}
+
+// ClosePools closes the cached pools bound to branch (so that the branch
+// can be deleted).
+func (c *Cluster) ClosePools(branch string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, p := range c.pools {
+		if strings.HasSuffix(k, "/"+branch) && branch != "" {
+			p.Close()
+			delete(c.pools, k)
+		}
+	}
 }
 
 // Close stops the proxies and closes connections (databases are kept for

@@ -3,6 +3,7 @@ package disttest
 import (
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 
@@ -58,6 +59,9 @@ const (
 
 // NewOracle connects to the oracle server.
 func NewOracle(prefix string) (*Oracle, error) {
+	if pf := os.Getenv("DIST_PREFIX"); pf != "" {
+		prefix = pf + prefix
+	}
 	c, err := client.Connect(OracleAddr(), user, pass, "")
 	if err != nil {
 		return nil, err
