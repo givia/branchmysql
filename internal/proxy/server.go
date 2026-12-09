@@ -20,6 +20,7 @@ import (
 	"github.com/go-mysql-org/go-mysql/server"
 
 	"github.com/givia/branchmysql/internal/catalog"
+	"github.com/givia/branchmysql/internal/dtrace"
 	"github.com/givia/branchmysql/internal/rewrite"
 	"github.com/givia/branchmysql/internal/trace"
 )
@@ -70,6 +71,10 @@ type Config struct {
 	TraceRequired bool
 	// TraceLockWait bounds waits for a trace's lock, in seconds (default 10).
 	TraceLockWait int
+
+	// Dist makes the proxy a participant of a distributed cluster
+	// (docs/DIST_PROTOCOL.md). Nil: single-server mode.
+	Dist *DistConfig
 }
 
 // BranchSeparator splits "user+branch" login names.
@@ -87,6 +92,8 @@ type Proxy struct {
 
 	usersMu sync.Mutex
 	users   map[int64]int // sessions per branch id (this process)
+
+	dist *dtrace.Participant
 }
 
 // useBranch moves one session from branch old to branch b (0: none).
@@ -158,7 +165,16 @@ func New(cfg Config) (*Proxy, error) {
 	if purge <= 0 {
 		purge = time.Minute
 	}
-	return &Proxy{cfg: cfg, cat: cat, srv: srv, preds: newPredRegistry(), purgeEvery: purge, side: make(chan *client.Conn, 8), users: map[int64]int{}}, nil
+	px := &Proxy{cfg: cfg, cat: cat, srv: srv, preds: newPredRegistry(), purgeEvery: purge, side: make(chan *client.Conn, 8), users: map[int64]int{}}
+	if cfg.Dist != nil {
+		if px.dist, err = dtrace.NewParticipant(cfg.Dist.Name, cat, cfg.BackendAddr, cfg.BackendUser, cfg.BackendPassword, cfg.Dist.Coord); err != nil {
+			return nil, err
+		}
+		if cfg.Verbose {
+			px.dist.Logf = log.Printf
+		}
+	}
+	return px, nil
 }
 
 // Catalog exposes the metadata cache (used by tests and tools).
@@ -166,7 +182,7 @@ func (p *Proxy) Catalog() *catalog.Catalog { return p.cat }
 
 // Serve accepts client connections until the listener is closed.
 func (p *Proxy) Serve(ln net.Listener) error {
-	p.started.Do(func() { go p.maintain() })
+	p.started.Do(func() { go p.maintain(); p.startDist() })
 	for {
 		nc, err := ln.Accept()
 		if err != nil {

@@ -1,0 +1,38 @@
+# Distributed trace PoC (docs/DIST_ARCHITECTURE.md).
+#
+# Database tier only (tests run proxies and the coordinator in-process):
+#   docker compose -f dist/docker-compose.yml up -d --wait
+# Whole stack (independent proxies, coordinator, services, gateway):
+#   docker compose -f dist/docker-compose.yml --profile stack up -d --build --wait
+#
+# Three independent participant servers (one per service database), the
+# coordinator's own store, and a separate server for the independent oracle.
+name: bmdist
+
+x-mysql: &mysql
+  image: mysql:8.4
+  environment:
+    MYSQL_ROOT_PASSWORD: root
+  command: ["--skip-log-bin", "--innodb-buffer-pool-size=256M", "--max-connections=2000"]
+  healthcheck:
+    test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-proot"]
+    interval: 2s
+    timeout: 5s
+    retries: 90
+
+services:
+  mysql-a:
+    <<: *mysql
+    ports: ["127.0.0.1:13411:3306"]
+  mysql-b:
+    <<: *mysql
+    ports: ["127.0.0.1:13412:3306"]
+  mysql-c:
+    <<: *mysql
+    ports: ["127.0.0.1:13413:3306"]
+  mysql-coord:
+    <<: *mysql
+    ports: ["127.0.0.1:13414:3306"]
+  mysql-oracle:
+    <<: *mysql
+    ports: ["127.0.0.1:13415:3306"]

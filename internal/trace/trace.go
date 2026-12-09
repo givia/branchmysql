@@ -1008,3 +1008,10 @@ func (g *Gate) Abort(reason string) error {
 func (g *Gate) Check() (string, error) {
 	return pendingAbort(g.conn, g.cat, g.Trace.PK, true)
 }
+
+// PublishTable copies the latest committed version (<= wsHead) of every key
+// of workspace ws into branch target at revision rev and marks the versions
+// they replace. Used by distributed materialization (internal/dtrace).
+func PublishTable(conn *client.Conn, cat *catalog.Catalog, t *catalog.Table, ws, wsHead, target, rev int64) (int64, error) {
+	return publishTable(conn, cat, t, ws, wsHead, target, rev)
+}

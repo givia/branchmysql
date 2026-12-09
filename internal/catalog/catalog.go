@@ -391,6 +391,8 @@ func (c *Catalog) Bootstrap(conn *client.Conn) error {
 			fork_revision BIGINT NULL,
 			head_revision BIGINT NOT NULL DEFAULT 0,
 			created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+			dist_pending BIGINT NOT NULL DEFAULT 0,
+			dist_epoch BIGINT NOT NULL DEFAULT 0,
 			UNIQUE KEY name_uq (name)
 		) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS ` + c.T(TablesTable) + ` (
@@ -439,6 +441,19 @@ func (c *Catalog) Bootstrap(conn *client.Conn) error {
 		}
 		if n, _ := r.GetInt(0, 0); n == 0 {
 			if _, err := conn.Execute(`ALTER TABLE ` + c.T(TablesTable) + ` ADD COLUMN ` + col + ` TEXT NULL`); err != nil {
+				return err
+			}
+		}
+	}
+	// Distributed traces (docs/DIST_PROTOCOL.md §4.1): the pending
+	// reservation of a branch and the counter of reservations/resolutions.
+	for _, col := range []string{"dist_pending", "dist_epoch"} {
+		r, err := conn.Execute(`SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?`, meta, BranchesTable, col)
+		if err != nil {
+			return err
+		}
+		if n, _ := r.GetInt(0, 0); n == 0 {
+			if _, err := conn.Execute(`ALTER TABLE ` + c.T(BranchesTable) + ` ADD COLUMN ` + col + ` BIGINT NOT NULL DEFAULT 0`); err != nil {
 				return err
 			}
 		}
@@ -674,9 +689,14 @@ func (c *Catalog) CreateBranch(conn *client.Conn, name string, parent *Branch) (
 	if _, err := conn.Execute("BEGIN"); err != nil {
 		return nil, err
 	}
-	r, err := conn.Execute(fmt.Sprintf(`SELECT head_revision, name FROM %s WHERE id = %d FOR SHARE`, c.T(BranchesTable), parent.ID))
+	r, err := conn.Execute(fmt.Sprintf(`SELECT head_revision, name, dist_pending FROM %s WHERE id = %d FOR SHARE`, c.T(BranchesTable), parent.ID))
 	if err == nil && (r.RowNumber() == 0 || isDeletedName(rowString(r, 1))) {
 		err = mysql.NewError(mysql.ER_BAD_DB_ERROR, fmt.Sprintf("BranchMySQL: unknown branch '%s'", parent.Name))
+	}
+	if err == nil {
+		if p, _ := r.GetInt(0, 2); p != 0 {
+			err = ErrPending(parent.Name)
+		}
 	}
 	if err == nil {
 		head, _ := r.GetInt(0, 0)
@@ -705,6 +725,13 @@ const deletedPrefix = "#deleted-"
 
 func isDeletedName(n string) bool { return strings.HasPrefix(n, deletedPrefix) }
 
+// ErrPending is the error for an operation refused because the branch has a
+// pending (in-doubt) distributed reservation (docs/DIST_PROTOCOL.md §4.6).
+// 1213 tells clients to retry the whole transaction.
+func ErrPending(branch string) error {
+	return mysql.NewError(mysql.ER_LOCK_DEADLOCK, fmt.Sprintf("BranchMySQL: branch '%s' has an in-doubt distributed commit; retry the transaction", branch))
+}
+
 // DeleteBranch removes a branch and all of its rows. It fails for the root
 // branch and for a branch that other branches were forked from. The branch
 // row is first renamed (in a transaction holding its lock, which commits
@@ -723,12 +750,15 @@ func (c *Catalog) DeleteBranch(conn *client.Conn, b *Branch) (int64, error) {
 	if _, err := conn.Execute("BEGIN"); err != nil {
 		return 0, err
 	}
-	r, err := conn.Execute(fmt.Sprintf("SELECT name FROM %s WHERE id = %d FOR UPDATE", c.T(BranchesTable), b.ID))
+	r, err := conn.Execute(fmt.Sprintf("SELECT name, dist_pending FROM %s WHERE id = %d FOR UPDATE", c.T(BranchesTable), b.ID))
 	if err != nil {
 		return fail(err)
 	}
 	if r.RowNumber() == 0 || isDeletedName(rowString(r, 0)) {
 		return fail(mysql.NewError(mysql.ER_BAD_DB_ERROR, fmt.Sprintf("BranchMySQL: unknown branch '%s'", b.Name)))
+	}
+	if p, _ := r.GetInt(0, 1); p != 0 {
+		return fail(ErrPending(b.Name))
 	}
 	r, err = conn.Execute(fmt.Sprintf("SELECT name FROM %s WHERE parent_id = %d ORDER BY id FOR SHARE", c.T(BranchesTable), b.ID))
 	if err != nil {

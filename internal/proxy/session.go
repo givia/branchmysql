@@ -66,6 +66,13 @@ type Session struct {
 	txIso   string // level of the open transaction
 	snapRev int64  // pinned snapshot revision of the own branch, -1 = none
 
+	// Distributed mode (dist.go): pinned global snapshot (-1: latest), the
+	// branch epoch at the transaction's first write (-1: none yet), and the
+	// visible chain pinned for a REPEATABLE READ transaction.
+	distSnap    int64
+	distEpoch   int64
+	distTxChain []catalog.Level
+
 	lockWaitTimeout int64             // @@innodb_lock_wait_timeout, for predicate-lock waits
 	serialLocked    map[string]bool   // SERIALIZABLE: tables range-locked by this transaction
 	writeDepth      int               // nesting of writeTx (statements built from others)
@@ -114,7 +121,7 @@ func (s *Session) reapIdle(c *server.Conn, done <-chan struct{}) {
 func (s *Session) touch() { s.lastActive.Store(time.Now().UnixNano()) }
 
 func newSession(p *Proxy) *Session {
-	return &Session{p: p, parser: parser.New(), asOf: -1, opts: p.cfg.Rewrite, autocommit: true, snapRev: -1}
+	return &Session{p: p, parser: parser.New(), asOf: -1, opts: p.cfg.Rewrite, autocommit: true, snapRev: -1, distSnap: -1, distEpoch: -1}
 }
 
 func (s *Session) logf(format string, args ...any) {
@@ -878,6 +885,11 @@ func (s *Session) handle0(sql string, args []any, binary bool) (*mysql.Result, e
 		}
 		// Locking reads (FOR UPDATE/SHARE) read the latest committed state,
 		// plain reads the transaction's snapshot, as in InnoDB.
+		if sel, ok := st.(*ast.SelectStmt); ok && sel.LockInfo != nil && sel.LockInfo.LockType != ast.SelectLockNone {
+			if err := s.distWriteCheck(); err != nil {
+				return nil, err
+			}
+		}
 		if sel, ok := st.(*ast.SelectStmt); !ok || sel.LockInfo == nil || sel.LockInfo.LockType == ast.SelectLockNone {
 			chain, err := s.readChain()
 			if err != nil {
@@ -1592,6 +1604,9 @@ func (s *Session) beginBackend(sql string) error {
 // REPEATABLE READ transaction the own branch is limited to the snapshot
 // revision pinned at the first such read, plus the transaction's own rows.
 func (s *Session) readChain() ([]catalog.Level, error) {
+	if s.asOf < 0 && s.distApplies() {
+		return s.distReadChain()
+	}
 	if !s.inTx || s.txIso != "REPEATABLE-READ" || s.asOf >= 0 {
 		return s.chain, nil
 	}
@@ -1637,6 +1652,7 @@ func (s *Session) endTx() {
 	s.inTx = false
 	s.txWrites = nil
 	s.snapRev = -1
+	s.distEpoch, s.distTxChain = -1, nil
 	s.p.preds.release(s)
 }
 
@@ -1663,9 +1679,15 @@ func (s *Session) commitTx() (*mysql.Result, error) {
 func (s *Session) publish() error {
 	b := s.branch.ID
 	// A branch being deleted (renamed by BRANCH DELETE) takes no commits.
-	ur, err := s.be.Execute(fmt.Sprintf("UPDATE %s SET head_revision = head_revision + 1 WHERE id = %d AND name NOT LIKE '#deleted-%%'", s.p.cat.T(catalog.BranchesTable), b))
+	cond := s.distCommitCond()
+	ur, err := s.be.Execute(fmt.Sprintf("UPDATE %s SET head_revision = head_revision + 1 WHERE id = %d AND name NOT LIKE '#deleted-%%'%s", s.p.cat.T(catalog.BranchesTable), b, cond))
 	if err != nil {
 		return err
+	}
+	if ur.AffectedRows == 0 && cond != "" {
+		// A distributed commit was reserved or published on this branch
+		// during the transaction (docs/DIST_PROTOCOL.md §4.6, G9).
+		return catalog.ErrPending(s.branch.Name)
 	}
 	if ur.AffectedRows == 0 {
 		return mysql.NewError(mysql.ER_UNKNOWN_ERROR, fmt.Sprintf("BranchMySQL: branch '%s' was deleted; the transaction was rolled back", s.branch.Name))
@@ -1729,6 +1751,9 @@ func (s *Session) writeTx(fn func() (*mysql.Result, error)) (*mysql.Result, erro
 		}
 		s.startTx()
 	} else if _, err := s.be.Execute("SAVEPOINT _bm_stmt"); err != nil {
+		return nil, err
+	}
+	if err := s.distWriteCheck(); err != nil {
 		return nil, err
 	}
 	r, err := fn()

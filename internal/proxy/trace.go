@@ -123,7 +123,7 @@ func traceErr(code uint16, msg string) error {
 // traceState is a session's participation.
 type traceState struct {
 	ctx      *traceContext // trace of the open local transaction (gate held)
-	gate     *trace.Gate
+	gate     traceGate
 	gateConn *client.Conn
 	home     *catalog.Branch // the session's own branch, for statements without context
 	shadow   *Session        // legacy: the session's twin in the reference workspace
@@ -222,6 +222,9 @@ func (s *Session) traceBind(tc *traceContext, role string) error {
 	if s.asOf >= 0 {
 		return traceErr(mysql.ER_SPECIFIC_ACCESS_DENIED_ERROR, "a historical (AT) session cannot join a trace")
 	}
+	if s.p.dist != nil {
+		return s.distBind(tc, role)
+	}
 	if s.tr.gateConn == nil {
 		c, err := client.Connect(s.p.cfg.BackendAddr, s.p.cfg.BackendUser, s.p.cfg.BackendPassword, "")
 		if err != nil {
@@ -306,6 +309,7 @@ func (s *Session) traceAbort(reason string) error {
 	if sh := s.tr.shadow; sh != nil && sh.inTx {
 		_, _ = sh.rollbackTx()
 	}
+	s.distAbortGlobal(id, reason)
 	return mysql.NewError(trace.ErrTraceAborted, fmt.Sprintf("BranchMySQL: trace %s aborted: %s", id, reason))
 }
 

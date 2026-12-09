@@ -49,7 +49,12 @@ func (s *Session) admin(sql string) (*mysql.Result, error) {
 		return nil, adminErr("BRANCH %s is not allowed inside a transaction", cmd)
 	}
 	switch cmd {
+	case "SNAPSHOT":
+		return s.distSnapshotCmd(f)
 	case "CREATE":
+		if s.p.dist != nil {
+			return nil, adminErr("in distributed mode branches are created through the coordinator (one global fork point on every database)")
+		}
 		if len(f) != 3 && !(len(f) == 5 && strings.EqualFold(f[3], "FROM")) {
 			return nil, adminErr("usage: BRANCH CREATE <name> [FROM <parent>]")
 		}
