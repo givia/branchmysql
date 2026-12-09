@@ -209,7 +209,17 @@ Each database `k` (metadata schema):
 4. **Operate.** Each local transaction of `X` on `k` holds the local trace
    lock, with a crash guard, exactly as in the single-server design: the
    local transactions of `X` on `k` are serialized, and a participant that
-   dies inside one leaves a guard that makes `k` vote NO.
+   dies inside one leaves a guard that makes `k` vote NO. Under the lock,
+   a sub-trace that is not ACTIVE refuses the statement. An ACTIVE one also
+   reads `X`'s state in `K` and refuses (and aborts locally, voting NO)
+   unless `X` is still ACTIVE. Without that read, a statement arriving after
+   the freeze or the decision, on a database whose prepare or resolve
+   message was lost, would run in a trace that can no longer commit it.
+   *(Revised: found by the differential run, §5.3 of the report.)* The
+   check is linearizable: the freeze takes `X`'s lock in `K`, and prepare
+   takes the sub-trace lock this local transaction holds, so an `X` still
+   ACTIVE at the read is prepared on `k` only after the local transaction
+   ends.
 
 ### 4.3 Finalization
 

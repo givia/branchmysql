@@ -104,6 +104,10 @@ func TestDistBench(t *testing.T) {
 		var marks map[string]time.Time
 		c.Coord.Hook = func(p string) error {
 			mu.Lock()
+			if marks == nil {
+				mu.Unlock()
+				return nil // enlistment during the operations: not timed
+			}
 			if _, ok := marks[p]; !ok {
 				marks[p] = time.Now()
 			}

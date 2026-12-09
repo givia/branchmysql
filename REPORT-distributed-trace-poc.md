@@ -121,21 +121,21 @@ from one store; yes for the store's identity: `cluster_id` binding and
 
 ## 4. Guarantees and how each was validated
 
-| Guarantee (DIST_PROTOCOL.md §3) | Model checker | Failure tests | Differential | Impl. mutants ⏳ | Demo |
+| Guarantee (DIST_PROTOCOL.md §3) | Model checker | Failure tests | Differential | Impl. mutants | Demo |
 |---|---|---|---|---|---|
-| G1 global atomic visibility | every state, snapshot + latest observers | `AtomicVisibilityObservers`, every crash point | `observe` steps vs. oracle | snapshot-read-unbounded-by-head, overlay-ignores-snapshot, committed-invisible-until-materialized | E, F (observers) |
+| G1 global atomic visibility | every state, snapshot + latest observers | `AtomicVisibilityObservers`, `SnapshotReadRace`, every crash point | `observe` steps vs. oracle | snapshot-read-unbounded-by-head, overlay-ignores-snapshot, committed-invisible-until-materialized | E, F (observers) |
 | G2 consistent cross-DB snapshots | yes | `CoordinatorCrash` (state at `g` and `g−1`) | `observe W-k` steps | stale-decision-cache | A |
 | G3 read-your-own-writes | — | `CommitAndAbort` | every traced read | — | — |
 | G4/G5 isolation between traces / branches | yes | `ConflictingTraces` | every case (branches `f`, `g`, `base`) | — | — |
 | G6 shared environment protection | — | `OrdinaryWrites` | shared state checked after every case | — | D |
 | G7 global abort before decision | yes | `PrepareAckLost`, `Partition`, `ParticipantCrashBeforePrepare` | `abort`, `crashop`, faults | ignore-abort-requests, ignore-dead-guard, decide-without-all-votes | B, G, H |
-| G8 irrevocable commit | yes | `StaleCoordinator`, `CoordinatorCrash` | `crash:*` faults | decision-not-final | F |
+| G8 irrevocable commit | yes | `StaleCoordinator`, `StaleCoordinatorAfterDecision`, `CoordinatorCrash` | `crash:*` faults | decision-not-final | F |
 | G9 no silent lost updates | yes | `OrdinaryWrites` | `ord` steps | no-epoch-check-at-commit, prepare-without-reservation | — |
 | G10 declared isolation | yes | `ConflictingTraces` | variant `conflict` | no-first-committer-validation, no-doom-check | C |
 | G11 exactly-once publication | yes | `CoordinatorCrash` (one committed sub-trace per database), `DuplicatedReorderedMessages` | final state vs. oracle | materialize-without-reservation-check | — |
 | G12 crash recovery | crash transitions | 9 crash points, `ParticipantCrashAfterPrepare` | `crash:*`, `lose:k`, `unresolved:k` | premature-cleanup | F, G, H |
-| G13 missing trace context | — | `MissingContext` | — | statements-after-prepare | — |
-| G14 fail closed | — | `Partition`, `RegressedStore` | — | no-watermark-fence, no-cluster-binding | — |
+| G13 missing trace context, late statements | — | `MissingContext`, `LateStatement` | late operations | statements-after-prepare, no-state-check-at-acquire | — |
+| G14 fail closed | — | `Partition`, `RegressedStore`, `ForeignStore` | — | no-watermark-fence, no-cluster-binding | — |
 
 ## 5. Validation results
 
@@ -178,8 +178,10 @@ expected.
 
 `test/dist/failure_test.go`, 3 in-process proxies and an in-process
 coordinator over a fault-injecting network, each database on its own MySQL
-8.4 server. **14/14 pass**, before and after the connection-pool fix (§11)
-(356 s, `dist-results/failure.log`).
+8.4 server. **18/18 pass** on the final commit (351 s,
+`dist-results/failure.log`). The first 14 also passed before and after the
+connection-pool fix (§11). The last four were added after the
+implementation mutants (§5.4) and the 12,000-case run (§5.3) showed gaps.
 
 | Test | What it does |
 |---|---|
@@ -197,6 +199,10 @@ coordinator over a fault-injecting network, each database on its own MySQL
 | `MissingContext` | no context inside a traced transaction, malformed context, bad token |
 | `AtomicVisibilityObservers` | 3 observers (1 at latest, 2 at global snapshots) during 15 commits with delayed and lost materializations: 0 inconsistent of ~19,000 observations |
 | `CommitAndAbort` | basic scenario |
+| `StaleCoordinatorAfterDecision` | a coordinator stalls before deciding while another decides and dies before resolving: the stalled one must not decide again (`g` is final) |
+| `ForeignStore` | `K` replaced by another cluster's store whose watermark passes every `max_g`: refused by the cluster binding alone |
+| `SnapshotReadRace` | a trace with `g > S` prepares, commits and materializes between a snapshot read's lookup and its data read (hook `part.view.after-lookup`): the read does not see it. This is the model checker's counterexample, replayed on the implementation |
+| `LateStatement` | statements reach a database after the trace was aborted (by the gateway, or at finalization) while the prepare and resolve messages to it were lost: refused |
 
 ### 5.3 Differential testing against an independent oracle
 
@@ -221,37 +227,102 @@ reservations, unresolved sub-traces).
 | ⏳ `conflict`, seed 1 | 4,000 | | |
 | ⏳ `faults`, seed 1 | 4,000 | | |
 
+**First 12,000-case attempt (superseded).** The `default` variant
+completed 4,000 cases with 29 discrepancies. The `conflict` variant had 3
+by case 1,343 when the run was stopped. Logs:
+`dist-results/superseded/`. There were three causes:
+
+* **Implementation bug (1 case, default 2896).** A trace was aborted at
+  finalization, and the abort message to database b was lost (fault
+  `unresolved:b`). b's sub-trace was still ACTIVE, so a later statement of
+  the aborted trace ran there and returned rows. No data was affected,
+  because the trace's workspace is discarded. But a statement after the
+  freeze must be refused (failure matrix row 22). Fix: when a local
+  transaction of a trace starts on an ACTIVE sub-trace, the participant reads
+  the trace's state in `K` and refuses unless it is ACTIVE. This costs one
+  read in `K` per traced local transaction (§6). It has its own failure test
+  (`LateStatement`) and mutant (`no-state-check-at-acquire`).
+* **Oracle modelling error (4 cases, default 2090 and 2706, conflict 776
+  and 1343).** A participant crashed twice on the same database. The second
+  crash happens at the same point as the first (`part.acquire.after-lock`),
+  before the participant reads the first crash's guard, so no abort request
+  reaches `K`. The oracle treated the second crash as a refusal that
+  requests an abort, and so expected later enlistments on other databases
+  to be refused. The trace aborts either way (NO vote). The oracle now
+  models the second crash as another crash.
+* **Harness (24 cases).** A branch delete at the end of a case found a
+  proxy session that was still closing. The runner now retries while the
+  branch is in use.
+
+All five result cases pass when replayed alone on the final commit
+(`DIST_SEED=<case> DIST_CASES=1`). The table above is from the full rerun
+on the final commit.
+
 The first 50-case run reported 450 discrepancies, all of class `harness`:
 the runner could not delete a case's branches while its own pooled
 connections still used them. That was fixed in the harness, with no change
 to the implementation.
 
-### 5.4 Mutation testing of the implementation ⏳
+### 5.4 Mutation testing of the implementation
 
 `scripts/dist-mutants.py` removes or weakens one essential rule at a time
-in the real code. For each mutant it runs the failure suite, then the
-differential harness (60 cases × 3 variants), stopping at the first suite
-that fails.
+in the real code (`internal/dtrace/part.go`, `coord.go`,
+`internal/proxy/dist.go`). For each mutant it runs the failure suite, then
+the differential harness (60 cases × 3 variants, seed 7001), stopping at the
+first suite that fails. "Killed by" names the first suite that failed and
+its failing tests.
 
-| Mutant | Rule removed | Result |
-|---|---|---|
-| snapshot-read-unbounded-by-head | §4.4 head bound (stale visibility) | ⏳ |
-| overlay-ignores-snapshot | committed trace with `g > S` shown at `S` | ⏳ |
-| committed-invisible-until-materialized | overlay disabled (visibility tied to materialization) | ⏳ |
-| stale-decision-cache | undecided cached for latest reads | ⏳ |
-| no-watermark-fence | `W < max_g` accepted | ⏳ |
-| no-cluster-binding | foreign store accepted | ⏳ |
-| no-epoch-check-at-commit | missing fencing of ordinary commits | ⏳ |
-| no-first-committer-validation | prepare validation | ⏳ |
-| no-doom-check | open after a newer committed trace | ⏳ |
-| statements-after-prepare | admission freeze on the participant | ⏳ |
-| ignore-dead-guard | crash guard | ⏳ |
-| ignore-abort-requests | global abort before the decision | ⏳ |
-| decide-without-all-votes | incomplete participant preparation | ⏳ |
-| decision-not-final | conditional decision | ⏳ |
-| prepare-without-reservation | durable reservation | ⏳ |
-| premature-cleanup | cleanup before resolution | ⏳ |
-| materialize-without-reservation-check | resolve sanity checks | ⏳ |
+| Mutant | Rule removed | First run (14 failure tests) | Final run (18 failure tests) ⏳ |
+|---|---|---|---|
+| snapshot-read-unbounded-by-head | §4.4 head bound (stale visibility) | **survived** | ⏳ |
+| overlay-ignores-snapshot | committed trace with `g > S` shown at `S` | failure: AtomicVisibilityObservers, ParticipantCrashAfterPrepare | ⏳ |
+| committed-invisible-until-materialized | overlay disabled (visibility tied to materialization) | failure: AtomicVisibilityObservers, CoordinatorCrash, OrdinaryWrites, ParticipantCrashAfterPrepare, Partition | ⏳ |
+| stale-decision-cache | undecided cached for latest reads | failure: AtomicVisibilityObservers, ConflictingTraces, CoordinatorCrash, OrdinaryWrites | ⏳ |
+| no-watermark-fence | `W < max_g` accepted | failure: RegressedStore | ⏳ |
+| no-cluster-binding | foreign store accepted | **survived** | ⏳ |
+| no-epoch-check-at-commit | missing fencing of ordinary commits | failure: OrdinaryWrites | ⏳ |
+| no-first-committer-validation | prepare validation | failure: ConflictingTraces, OrdinaryWrites | ⏳ |
+| no-doom-check | open after a newer committed trace | failure: ConflictingTraces | ⏳ |
+| statements-after-prepare | admission freeze on the participant (prepared sub-trace) | differential `default` (1 result discrepancy) | ⏳ |
+| no-state-check-at-acquire | admission freeze on the participant (sub-trace still ACTIVE, message lost) | (added after the first run) | ⏳ |
+| ignore-dead-guard | crash guard | failure: ParticipantCrashBeforePrepare | ⏳ |
+| ignore-abort-requests | global abort before the decision | failure: ParticipantCrashBeforePrepare | ⏳ |
+| decide-without-all-votes | incomplete participant preparation | failure: CoordinatorCrash, Partition, PrepareAckLost | ⏳ |
+| decision-not-final | conditional decision | **survived** | ⏳ |
+| prepare-without-reservation | durable reservation | failure: CoordinatorCrash, ParticipantCrashAfterPrepare, ParticipantCrashBeforePrepare, PrepareAckLost | ⏳ |
+| premature-cleanup | cleanup before resolution | failure: AtomicVisibilityObservers, CoordinatorCrash, OrdinaryWrites | ⏳ |
+| materialize-without-reservation-check | resolve sanity checks (assertions) | **survived** (equivalent, see below) | ⏳ |
+
+**First run: 13/17 killed.** Four mutants survived. Each was analysed:
+
+* **decision-not-final** was a test gap, and the mutant is a real bug. If
+  a stalled coordinator reaches its decision after another coordinator
+  committed the trace but before resolution changed the participants' rows
+  in `K`, the mutant commits the trace a second time with a new `g`. That
+  changes the commit order after it was reported, and a reader at a
+  snapshot between the two values loses the trace. The existing
+  `StaleCoordinator` test let the first coordinator resolve before the
+  stalled one went on, so the rows were no longer PREPARED. New test:
+  `StaleCoordinatorAfterDecision` (kills it: `g` 2 → 3).
+* **no-cluster-binding** was a test gap. `RegressedStore` replaces `K` with
+  a store whose watermark is behind, which the watermark fence already
+  catches. New test: `ForeignStore`, another cluster's store that is ahead
+  (kills it).
+* **snapshot-read-unbounded-by-head** was a test gap. It is the model
+  checker's race (§5.1), whose window is too narrow for the random tests to
+  hit. New hook point `part.view.after-lookup` and test `SnapshotReadRace`,
+  which replays the counterexample deterministically (kills it: the
+  snapshot read saw the trace with `g = S + 1`).
+* **materialize-without-reservation-check** is an equivalent mutant. It
+  removes two assertions in `apply`: the sub-trace is PREPARED, and the
+  branch's pending reservation is the sub-trace's. Under the protocol a
+  COMMITTED decision implies that every sub-trace is PREPARED, and only this
+  `apply` clears the reservation, so neither assertion can fail unless
+  another rule is already broken. The model checker checks that invariant
+  (pending = R while PREPARED). The assertions stay as defence in depth.
+
+The 12,000-case run added **no-state-check-at-acquire** for the
+implementation bug it found (§5.3).
 
 ### 5.5 Demo (real processes, Docker Compose)
 
