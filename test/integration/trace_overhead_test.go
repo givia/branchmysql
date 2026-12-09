@@ -85,21 +85,28 @@ func TestTraceOverhead(t *testing.T) {
 		}
 	})
 	for _, n := range []int{1, 100, 1000, 5000} {
-		name := fmt.Sprintf("pub%d", n)
-		te.branch(t, name)
-		tr := te.start(t, name)
-		mustExec(t, hotel, tctx(tr)+fmt.Sprintf("UPDATE rooms SET price = price + 1 WHERE room_id >= 1000 AND room_id < %d", 1000+n))
-		t0 := time.Now()
-		f, err := te.coord.Finalize(te.cconn, tr.TraceID)
-		if err != nil || f.State != trace.Committed {
-			t.Fatalf("%v %v", err, f)
+		var pub, cl []time.Duration
+		var published string
+		for rep := 0; rep < 3; rep++ {
+			name := fmt.Sprintf("pub%d-%d", n, rep)
+			te.branch(t, name)
+			tr := te.start(t, name)
+			mustExec(t, hotel, tctx(tr)+fmt.Sprintf("UPDATE rooms SET price = price + 1 WHERE room_id >= 1000 AND room_id < %d", 1000+n))
+			t0 := time.Now()
+			f, err := te.coord.Finalize(te.cconn, tr.TraceID)
+			if err != nil || f.State != trace.Committed {
+				t.Fatalf("%v %v", err, f)
+			}
+			pub = append(pub, time.Since(t0))
+			published = scalar(t, te.backend, "SELECT published_rows FROM _bm_traces WHERE trace_id = ?", tr.TraceID)
+			t0 = time.Now()
+			if err := te.coord.Cleanup(te.cconn, tr.TraceID); err != nil {
+				t.Fatal(err)
+			}
+			cl = append(cl, time.Since(t0))
 		}
-		life[fmt.Sprintf("publish %d changed rows", n)] = float64(time.Since(t0).Microseconds()) / 1000
-		t0 = time.Now()
-		if err := te.coord.Cleanup(te.cconn, tr.TraceID); err != nil {
-			t.Fatal(err)
-		}
-		life[fmt.Sprintf("cleanup after %d changed rows", n)] = float64(time.Since(t0).Microseconds()) / 1000
+		life[fmt.Sprintf("publish %d changed rows (published %s)", n, published)] = median(pub)
+		life[fmt.Sprintf("cleanup after %d changed rows", n)] = median(cl)
 	}
 	out["lifecycle (ms)"] = life
 	t.Logf("lifecycle: %v", life)

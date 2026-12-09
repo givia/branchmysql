@@ -283,6 +283,19 @@ func TestTraceDifferentialCompatible(t *testing.T) {
 	runDifferential(t, "c", k, int64(envInt("TRACE_SEED", 1))+1_000_000, envInt("TRACE_CASES_COMPAT", envInt("TRACE_CASES", 200)/4), envInt("TRACE_WORKERS", 4), rep)
 }
 
+// TestTraceDifferentialWrites: legacy-heavy, write-heavy workloads on
+// diverged targets, so that write-set comparisons decide often.
+func TestTraceDifferentialWrites(t *testing.T) {
+	k := DefaultKnobs
+	k.PLegacy, k.PWrite, k.PDiverge = 0.9, 0.8, 0.8
+	k.PTwoTraces, k.PDuringWrite = 0, 0
+	rep := os.Getenv("TRACE_REPORT")
+	if rep != "" {
+		rep = strings.TrimSuffix(rep, ".json") + "-writes.json"
+	}
+	runDifferential(t, "w", k, int64(envInt("TRACE_SEED", 1))+2_000_000, envInt("TRACE_CASES_WRITES", envInt("TRACE_CASES", 200)/5), envInt("TRACE_WORKERS", 4), rep)
+}
+
 func runDifferential(t *testing.T, tag string, k Knobs, seed0 int64, n, workers int, report string) {
 	if report == "" {
 		report = "trace-diff-" + tag + ".json"

@@ -3,3 +3,5 @@ test/mtr/results/
 *.reject
 .scratch/
 __pycache__/
+trace-diff-*.json
+trace-results/

@@ -42,7 +42,7 @@ step vet          $GO vet ./...
 step unit         $GO test -count=1 ./internal/... ./pkg/...
 step integration  $GO test -count=1 -timeout 30m ./test/integration/
 step model        $GO test -count=1 -v -run 'TestTraceModel' ./test/trace/
-step differential $GO test -count=1 -v -timeout 6h -run 'TestTraceDifferential$|TestTraceDifferentialCompatible' ./test/trace/
+step differential $GO test -count=1 -v -timeout 6h -run 'TestTraceDifferential$|TestTraceDifferentialCompatible|TestTraceDifferentialWrites' ./test/trace/
 grep -h 'cases in' "$OUT/differential.log" || true
 if [ "${MUTANTS:-1}" != 0 ]; then
   MUTANT_REPORT="$OUT/mutants.json" step mutants python3 -B scripts/trace-mutants.py
