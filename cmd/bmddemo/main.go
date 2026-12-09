@@ -13,7 +13,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -470,7 +469,7 @@ func (r *rn) crashCheck() {
 // hold starts a workflow without finalizing it and saves its id.
 func (r *rn) hold() {
 	res, err := r.workflow("feature", 600, "&hold=1")
-	r.check("G hold", err == nil && res.State == "ACTIVE", "%+v %v", res, err)
+	r.check(scen()+" hold", err == nil && res.State == "ACTIVE", "%+v %v", res, err)
 	_ = os.WriteFile("/tmp/held", []byte(res.GID), 0o644)
 	if p := env("HELD_FILE", ""); p != "" {
 		_ = os.WriteFile(p, []byte(res.GID), 0o644)
@@ -488,7 +487,7 @@ func (r *rn) finalizeHeld() {
 	gid := heldGID()
 	var d wfResult
 	err := post(context.Background(), r.coord+"/traces/"+gid+"/finalize", nil, &d, nil)
-	r.check("G finalize with a participant down", err == nil && d.State == "ABORTED", "%+v %v", d, err)
+	r.check(scen()+" finalize with a participant down", err == nil && d.State == "ABORTED", "%+v %v", d, err)
 	ok := true
 	for _, db := range []string{"a", "b", "c"} {
 		var x int
@@ -496,7 +495,7 @@ func (r *rn) finalizeHeld() {
 			ok = false
 		}
 	}
-	r.check("G nothing visible", ok, "no database shows the aborted trace")
+	r.check(scen()+" nothing visible", ok, "no database shows the aborted trace")
 }
 
 func (r *rn) afterRestart() {
@@ -508,11 +507,26 @@ func (r *rn) afterRestart() {
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
-	r.check("G recovery", err == nil && v[0] == v[1] && v[1] == v[2] && v[0] != 600, "feature=%v %v", v, err)
-	res, err := r.workflow("feature", 700, "")
-	r.check("G service resumes", err == nil && res.State == "COMMITTED", "%+v %v", res, err)
-	if err != nil {
-		var e error = err
-		_ = errors.Unwrap(e)
+	r.check(scen()+" recovery", err == nil && v[0] == v[1] && v[1] == v[2] && v[0] != 600, "feature=%v %v", v, err)
+	// A service connection whose database restarted fails once (the proxy
+	// then closes it, as MySQL does); that workflow aborts cleanly. The next
+	// one must commit.
+	var res *wfResult
+	var tries []string
+	for i := 0; i < 3; i++ {
+		res, err = r.workflow("feature", 700, "")
+		if err == nil && res.State == "COMMITTED" {
+			break
+		}
+		if err == nil && res.State != "ABORTED" {
+			break // anything but a clean abort is a failure
+		}
+		tries = append(tries, fmt.Sprintf("%+v %v", res, err))
 	}
+	r.check(scen()+" service resumes", err == nil && res.State == "COMMITTED", "%+v %v (earlier attempts: %v)", res, err, tries)
+	v, _ = r.values("feature", -1)
+	r.check(scen()+" consistent", v == [3]int{700, 700, 700}, "feature=%v", v)
 }
+
+// scen labels the participant-outage phases (G: proxy down, H: database down).
+func scen() string { return env("SCENARIO", "G") }

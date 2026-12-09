@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-mysql-org/go-mysql/client"
 	"github.com/go-mysql-org/go-mysql/mysql"
@@ -18,23 +19,39 @@ import (
 type pool struct {
 	addr, user, pass, db string
 	mu                   sync.Mutex
-	free                 []*client.Conn
+	free                 []idleConn
 	closed               bool
 }
+
+type idleConn struct {
+	c     *client.Conn
+	since time.Time
+}
+
+// idleCheck: a connection idle for longer is pinged before reuse (the
+// server may have restarted or closed it).
+const idleCheck = time.Second
 
 func newPool(addr, user, pass, db string) *pool {
 	return &pool{addr: addr, user: user, pass: pass, db: db}
 }
 
 func (p *pool) get() (*client.Conn, error) {
-	p.mu.Lock()
-	if n := len(p.free); n > 0 {
-		c := p.free[n-1]
+	for {
+		p.mu.Lock()
+		n := len(p.free)
+		if n == 0 {
+			p.mu.Unlock()
+			break
+		}
+		ic := p.free[n-1]
 		p.free = p.free[:n-1]
 		p.mu.Unlock()
-		return c, nil
+		if time.Since(ic.since) < idleCheck || ic.c.Ping() == nil {
+			return ic.c, nil
+		}
+		ic.c.Close()
 	}
-	p.mu.Unlock()
 	c, err := client.Connect(p.addr, p.user, p.pass, p.db)
 	if err != nil {
 		return nil, errors.Join(ErrUnavailable, err)
@@ -54,15 +71,15 @@ func (p *pool) put(c *client.Conn, ok bool) {
 		c.Close()
 		return
 	}
-	p.free = append(p.free, c)
+	p.free = append(p.free, idleConn{c, time.Now()})
 }
 
 func (p *pool) close() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.closed = true
-	for _, c := range p.free {
-		c.Close()
+	for _, ic := range p.free {
+		ic.c.Close()
 	}
 	p.free = nil
 }

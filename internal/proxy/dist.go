@@ -109,6 +109,11 @@ func (s *Session) distBind(tc *traceContext, role string) error {
 			return distErr(err)
 		}
 	}
+	if s.tr.gateConn != nil && s.tr.gateConn.Ping() != nil {
+		// The database restarted since the last local transaction.
+		s.tr.gateConn.Close()
+		s.tr.gateConn = nil
+	}
 	if s.tr.gateConn == nil {
 		c, err := client.Connect(s.p.cfg.BackendAddr, s.p.cfg.BackendUser, s.p.cfg.BackendPassword, "")
 		if err != nil {

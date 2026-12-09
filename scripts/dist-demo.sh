@@ -13,7 +13,7 @@
 set -u
 cd "$(dirname "$0")/.."
 dc() { docker compose -f dist/docker-compose.yml --profile stack "$@"; }
-run() { docker compose -f dist/docker-compose.yml --profile stack --profile tools run --rm -T runner "$@"; }
+run() { docker compose -f dist/docker-compose.yml --profile stack --profile tools run --rm -T -e SCENARIO="${SCENARIO:-G}" runner "$@"; }
 
 if [ "${1:-}" = down ]; then
   dc --profile tools down -v --remove-orphans
@@ -61,6 +61,7 @@ dc start proxy-c
 sleep 2
 check run after-restart
 
+export SCENARIO=H
 step "H: participant database down at finalization"
 check run hold
 dc stop mysql-b
