@@ -177,12 +177,15 @@ func (s *Session) distReadChain() ([]catalog.Level, error) {
 	if v.Bound != catalog.Unbounded && (c[0].Bound == catalog.Unbounded || v.Bound < c[0].Bound) {
 		c[0].Bound = v.Bound
 	}
+	// A snapshot read is bounded by the head seen at the lookup: between
+	// the lookup and the data read a trace with g > S could prepare, commit
+	// and materialize (found by the model checker, DIST_PROTOCOL.md §4.4).
+	// In a REPEATABLE READ transaction the lookup also pinned the InnoDB
+	// snapshot, so the bound holds for the whole transaction.
+	if (rr || snap >= 0) && (c[0].Bound == catalog.Unbounded || v.Head < c[0].Bound) {
+		c[0].Bound = v.Head
+	}
 	if rr {
-		// The consistent read above pinned the InnoDB snapshot; the
-		// branch's own committed rows are limited to its head then.
-		if c[0].Bound == catalog.Unbounded || v.Head < c[0].Bound {
-			c[0].Bound = v.Head
-		}
 		c[0].Temp = s.txTemp
 		s.snapRev = c[0].Bound
 	}

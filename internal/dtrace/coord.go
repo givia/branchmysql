@@ -26,6 +26,9 @@ type Coordinator struct {
 	// CallTimeout bounds each call to a participant.
 	CallTimeout time.Duration
 	Logf        func(format string, args ...any)
+	// Hook, if set, is called at the same points as the package's Hooks
+	// (per instance, for parallel tests).
+	Hook func(point string) error
 
 	mu    sync.RWMutex
 	parts map[string]PartAPI
@@ -285,7 +288,7 @@ func (c *Coordinator) Enlist(ctx context.Context, gid, token, db string) (*Enlis
 			return err
 		}
 		w := num(r, 0, 0)
-		if err := hook("coord.enlist.before-commit"); err != nil {
+		if err := c.hook("coord.enlist.before-commit"); err != nil {
 			return err
 		}
 		if _, err := conn.Execute("COMMIT"); err != nil {
@@ -423,7 +426,7 @@ func (c *Coordinator) Finalize(ctx context.Context, gid string) (*Decision, erro
 	if err := c.freeze(gid); err != nil {
 		return nil, err
 	}
-	if err := hook("coord.after-freeze"); err != nil {
+	if err := c.hook("coord.after-freeze"); err != nil {
 		return nil, err
 	}
 	d, err := c.Decision(ctx, gid)
@@ -434,13 +437,13 @@ func (c *Coordinator) Finalize(ctx context.Context, gid string) (*Decision, erro
 		if err := c.prepareAll(ctx, gid); err != nil {
 			return nil, err
 		}
-		if err := hook("coord.after-prepare"); err != nil {
+		if err := c.hook("coord.after-prepare"); err != nil {
 			return nil, err
 		}
 		if err := c.decide(gid); err != nil {
 			return nil, err
 		}
-		if err := hook("coord.after-decide"); err != nil {
+		if err := c.hook("coord.after-decide"); err != nil {
 			return nil, err
 		}
 		if d, err = c.Decision(ctx, gid); err != nil {
@@ -488,7 +491,7 @@ func (c *Coordinator) freeze(gid string) error {
 			rollback(conn)
 			return err
 		}
-		if err := hook("coord.freeze.before-commit"); err != nil {
+		if err := c.hook("coord.freeze.before-commit"); err != nil {
 			return err
 		}
 		_, err = conn.Execute("COMMIT")
@@ -653,7 +656,7 @@ func (c *Coordinator) decide(gid string) error {
 		if err != nil {
 			return fail(err)
 		}
-		if err := hook("coord.decide.before-commit"); err != nil {
+		if err := c.hook("coord.decide.before-commit"); err != nil {
 			return err
 		}
 		_, err = conn.Execute("COMMIT")
@@ -694,7 +697,7 @@ func (c *Coordinator) complete(ctx context.Context, gid string) {
 				if c.setPart(pk, pr.db, "'ENLISTED','PREPARED','REFUSED'", "APPLIED", "") != nil {
 					return
 				}
-				if hook("coord.after-resolve") != nil {
+				if c.hook("coord.after-resolve") != nil {
 					return
 				}
 			}
@@ -846,4 +849,13 @@ func (c *Coordinator) Status(ctx context.Context, gid string) (*TraceStatus, err
 		return err
 	})
 	return st, err
+}
+
+func (c *Coordinator) hook(point string) error {
+	if c.Hook != nil {
+		if err := c.Hook(point); err != nil {
+			return err
+		}
+	}
+	return hook(point)
 }

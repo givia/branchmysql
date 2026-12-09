@@ -35,6 +35,8 @@ type Participant struct {
 	// DecisionTimeout bounds a decision lookup by a reader or writer.
 	DecisionTimeout time.Duration
 	Logf            func(format string, args ...any)
+	// Hook, if set, is called at the same points as the package's Hooks.
+	Hook func(point string) error
 
 	pool  *pool
 	cache decisionCache
@@ -359,7 +361,7 @@ func (p *Participant) Open(ctx context.Context, gid, token string, info *EnlistI
 			if _, err := conn.Execute(fmt.Sprintf("UPDATE %s SET ws_branch = %d WHERE id = %d", p.Cat.T(SubTable), ws, pk)); err != nil {
 				return fail(err)
 			}
-			if err := hook("part.open.before-commit"); err != nil {
+			if err := p.hook("part.open.before-commit"); err != nil {
 				return err
 			}
 			if _, err := conn.Execute("COMMIT"); err != nil {
@@ -458,7 +460,7 @@ func (p *Participant) Acquire(conn *client.Conn, gid, token, participant string,
 		return nil, false, err
 	}
 	guard := num(r, 0, 0)
-	if err := hook("part.acquire.after-guard"); err != nil {
+	if err := p.hook("part.acquire.after-guard"); err != nil {
 		conn.Close()
 		return nil, false, err
 	}
@@ -479,7 +481,7 @@ func (p *Participant) Acquire(conn *client.Conn, gid, token, participant string,
 		}
 		return nil, false, err
 	}
-	if err := hook("part.acquire.after-lock"); err != nil {
+	if err := p.hook("part.acquire.after-lock"); err != nil {
 		conn.Close()
 		return nil, false, err
 	}
@@ -666,14 +668,14 @@ func (p *Participant) Prepare(ctx context.Context, gid string) (string, error) {
 			p.Cat.T(SubTable), rev, wsHead, s.pk)); err != nil {
 			return fail(err)
 		}
-		if err := hook("part.prepare.before-commit"); err != nil {
+		if err := p.hook("part.prepare.before-commit"); err != nil {
 			return err
 		}
 		if _, err := conn.Execute("COMMIT"); err != nil {
 			return err
 		}
 		vote = VoteYes
-		return hook("part.prepare.after-commit")
+		return p.hook("part.prepare.after-commit")
 	})
 	return vote, err
 }
@@ -759,7 +761,7 @@ func (p *Participant) apply(conn *client.Conn, gid string, d *Decision) (string,
 			}
 			rows += n
 			if i == 0 {
-				if err := hook("part.apply.after-first-table"); err != nil {
+				if err := p.hook("part.apply.after-first-table"); err != nil {
 					return "", err
 				}
 			}
@@ -785,7 +787,7 @@ func (p *Participant) apply(conn *client.Conn, gid string, d *Decision) (string,
 			return fail(err)
 		}
 	}
-	if err := hook("part.apply.before-commit"); err != nil {
+	if err := p.hook("part.apply.before-commit"); err != nil {
 		return "", err
 	}
 	if _, err := conn.Execute("COMMIT"); err != nil {
@@ -798,7 +800,7 @@ func (p *Participant) apply(conn *client.Conn, gid string, d *Decision) (string,
 		}
 		p.mu.Unlock()
 		p.logf("trace %s materialized at revision %d (g=%d)", gid, s.reserved, d.G)
-		return SubCommitted, hook("part.apply.after-commit")
+		return SubCommitted, p.hook("part.apply.after-commit")
 	}
 	return SubAborted, nil
 }
@@ -846,7 +848,7 @@ func (p *Participant) Cleanup(ctx context.Context, gid string) error {
 			}
 			if r.RowNumber() > 0 {
 				name := str(r, 0, 0)
-				if err := hook("part.cleanup.before-delete"); err != nil {
+				if err := p.hook("part.cleanup.before-delete"); err != nil {
 					return err
 				}
 				if strings.HasPrefix(name, "#deleted-") {
@@ -1039,4 +1041,13 @@ func (p *Participant) CreateBranch(ctx context.Context, name, parent string, s i
 		}
 		return p.Cat.Refresh(conn)
 	})
+}
+
+func (p *Participant) hook(point string) error {
+	if p.Hook != nil {
+		if err := p.Hook(point); err != nil {
+			return err
+		}
+	}
+	return hook(point)
 }

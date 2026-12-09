@@ -266,7 +266,13 @@ A proxy computing the visible chain of `B@k` for a read at snapshot `S`
   `[T_k ≤ wsHead, B@k ≤ R, ancestors…]`. Otherwise read
   `[B@k ≤ R − 1, ancestors…]`. If `d(X)` cannot be read: refuse (G14).
 * **Snapshot reads** also stop below the lowest materialized trace revision
-  of `B@k` whose `g > S`.
+  of `B@k` whose `g > S`, and *(revised)* are always bounded by the `head`
+  read in the lookup. The first version of this rule left a snapshot read
+  without pending reservation unbounded; the model checker found that a
+  trace could prepare, commit with `g > S` and materialize between the
+  lookup and the data read, which then saw it on one database only
+  (`snapshot → lookup → prepare → decide → resolve → read`). Latest reads
+  are not affected: a trace committed by then may be seen.
 * No pending reservation and latest: the ordinary chain.
 
 The overlay gives the committed state without waiting for materialization.
