@@ -843,3 +843,26 @@ func (g *Gate) Abort(reason string) error {
 	_, err := g.conn.Execute("COMMIT")
 	return err
 }
+
+// MarkInDoubt records, before a participant commits the same local
+// transaction in two workspaces, that the trace is aborted unless the mark
+// is cleared: a crash between the two commits then leaves the workspaces
+// diverged but the trace unable to publish. It runs on an autocommit
+// connection and returns the mark's id.
+func MarkInDoubt(conn *client.Conn, cat *catalog.Catalog, pk int64, who string) (int64, error) {
+	if _, err := conn.Execute(fmt.Sprintf("INSERT INTO %s (trace, reason) VALUES (%d, %s)", cat.T(AbortsTable), pk,
+		q(truncate(who+": crashed between committing the legacy reference and the target workspace")))); err != nil {
+		return 0, err
+	}
+	r, err := conn.Execute("SELECT LAST_INSERT_ID()")
+	if err != nil {
+		return 0, err
+	}
+	return r.GetInt(0, 0)
+}
+
+// ClearInDoubt removes a mark once both commits succeeded.
+func ClearInDoubt(conn *client.Conn, cat *catalog.Catalog, id int64) error {
+	_, err := conn.Execute(fmt.Sprintf("DELETE FROM %s WHERE id = %d", cat.T(AbortsTable), id))
+	return err
+}

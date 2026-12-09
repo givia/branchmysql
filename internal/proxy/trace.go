@@ -606,6 +606,99 @@ func (s *Session) legacyExec(sql string, args []any, binary bool) (*mysql.Result
 	if why := s.traceAdmit(x, st, true); why != "" {
 		return nil, s.traceAbort("unsupported in a trace: " + why)
 	}
+	if _, ok := st.(*ast.CommitStmt); ok {
+		return s.legacyCommit(sql)
+	}
+	// An autocommit write gets an explicit transaction in both workspaces,
+	// so that its two commits go through legacyCommit.
+	auto := false
+	switch st.(type) {
+	case *ast.InsertStmt, *ast.UpdateStmt, *ast.DeleteStmt:
+		if !s.inTx && !sh.inTx {
+			auto = true
+			if _, err := sh.handle("BEGIN", nil, false); err != nil {
+				return nil, s.traceAbort(err.Error())
+			}
+			if _, err := s.handle0("BEGIN", nil, false); err != nil {
+				return nil, s.traceAbort(err.Error())
+			}
+		}
+	}
+	r, err := s.legacyStmt(st, x, sql, args, binary)
+	if err != nil || !auto {
+		if err != nil && auto && s.tr.gate != nil {
+			// The same error in both workspaces: end the wrapping
+			// transactions as autocommit would have (the failed statement
+			// changed nothing).
+			if _, cerr := s.legacyCommit("COMMIT"); cerr != nil {
+				return nil, cerr
+			}
+		}
+		return r, err
+	}
+	if _, err := s.legacyCommit("COMMIT"); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+// legacyCommit commits the participant's local transaction in the reference
+// and then the target workspace. An in-doubt mark makes a crash between the
+// two commits abort the trace.
+func (s *Session) legacyCommit(sql string) (*mysql.Result, error) {
+	sh := s.tr.shadow
+	var mark int64
+	err := s.p.withSide(func(c *client.Conn) error {
+		var err error
+		mark, err = trace.MarkInDoubt(c, s.p.cat, s.tr.gate.Trace.PK, s.participant())
+		return err
+	})
+	if err != nil {
+		return nil, s.traceAbort("recording the commit: " + err.Error())
+	}
+	_, errL := sh.handle(sql, nil, false)
+	if err := TestHook("legacy.between-commits"); err != nil {
+		s.simulateCrash()
+		return nil, err
+	}
+	r, errT := s.handle0(sql, nil, false)
+	if errL != nil || errT != nil {
+		return nil, s.traceAbort(fmt.Sprintf("commit failed in one workspace (reference: %s, target: %s)", errText(errL), errText(errT)))
+	}
+	if err := s.p.withSide(func(c *client.Conn) error { return trace.ClearInDoubt(c, s.p.cat, mark) }); err != nil {
+		return nil, s.traceAbort("clearing the commit record: " + err.Error())
+	}
+	return r, nil
+}
+
+// simulateCrash drops every backend connection of the session without a
+// further statement, as if the proxy process had died: InnoDB rolls back what
+// is uncommitted and releases the trace lock.
+func (s *Session) simulateCrash() {
+	if s.tr != nil {
+		if s.tr.gateConn != nil {
+			s.tr.gateConn.Close()
+			s.tr.gateConn = nil
+		}
+		s.tr.gate, s.tr.ctx = nil, nil
+		if sh := s.tr.shadow; sh != nil {
+			sh.be.Close()
+			s.tr.shadow = nil
+		}
+	}
+	s.be.Close()
+	s.broken = true
+}
+
+// TestHook lets tests inject failures in the proxy (nil in production). An
+// error simulates the proxy dying at that point: the session's connections
+// are closed without further statements.
+var TestHook = func(point string) error { return nil }
+
+// legacyStmt executes one statement in both workspaces and compares.
+func (s *Session) legacyStmt(st ast.StmtNode, x *rewrite.Ctx, sql string, args []any, binary bool) (*mysql.Result, error) {
+	sh := s.tr.shadow
+	var err error
 	// Same NOW() / CURRENT_TIMESTAMP in both executions.
 	ts := fmt.Sprintf("SET timestamp = %.6f", float64(time.Now().UnixMicro())/1e6)
 	if _, err := s.be.Execute(ts); err != nil {
@@ -650,6 +743,10 @@ func (s *Session) legacyExec(sql string, args []any, binary bool) (*mysql.Result
 		}
 		argsT = nil
 	}
+	if err := TestHook("legacy.between-executions"); err != nil {
+		s.simulateCrash()
+		return nil, err
+	}
 	outs[1] = &outcome{}
 	if argsT == nil && args != nil {
 		outs[1].res, outs[1].err = s.handle0(sqlT, nil, false)
@@ -684,6 +781,10 @@ func (s *Session) legacyExec(sql string, args []any, binary bool) (*mysql.Result
 			}
 			outs[i].writes = diffStates(before[i], after)
 		}
+	}
+	if err := TestHook("legacy.before-compare"); err != nil {
+		s.simulateCrash()
+		return nil, err
 	}
 	if why := equivalent(st, outs[0], outs[1]); why != "" {
 		return nil, s.traceAbort("legacy statement not equivalent in the reference and target workspaces: " + why)
