@@ -504,6 +504,23 @@ func (p *Participant) Acquire(conn *client.Conn, gid, token, participant string,
 		_ = g.Abort(reason)
 		return nil, true, refuse(mysql.ER_UNKNOWN_ERROR, "trace %s aborted: %s", gid, reason)
 	}
+	// The sub-trace is ACTIVE here, but the trace may have been frozen or
+	// decided while that has not reached this database (a lost abort or
+	// prepare message): a statement after the freeze is refused and votes
+	// NO. The freeze takes the trace's lock in K and prepare takes this
+	// sub-trace's lock, so a trace still ACTIVE now is prepared only after
+	// this local transaction ends.
+	d, err := p.decision(context.Background(), gid, -1)
+	if err != nil {
+		rollback(conn)
+		_, _ = conn.Execute(fmt.Sprintf("DELETE FROM %s WHERE id = %d", p.Cat.T(SubAborts), guard))
+		return nil, false, refuse(mysql.ER_LOCK_WAIT_TIMEOUT, "trace %s: its state cannot be determined (%v); retry", gid, err)
+	}
+	if d.State != Active {
+		reason = fmt.Sprintf("an operation arrived on database %s while the trace was %s", p.Name, d.State)
+		_ = g.Abort(reason)
+		return nil, true, refuse(mysql.ER_UNKNOWN_ERROR, "trace %s aborted: %s", gid, reason)
+	}
 	return g, false, nil
 }
 
@@ -941,6 +958,9 @@ func (p *Participant) View(ctx context.Context, conn *client.Conn, b int64, s in
 	}
 	if r.RowNumber() == 0 {
 		return nil, refuse(mysql.ER_BAD_DB_ERROR, "branch %d not found", b)
+	}
+	if err := p.hook("part.view.after-lookup"); err != nil {
+		return nil, err
 	}
 	v := &View{Head: num(r, 0, 0), Pending: num(r, 0, 1), GID: str(r, 0, 2), Bound: catalog.Unbounded}
 	if first := num(r, 0, 5); first > 0 {

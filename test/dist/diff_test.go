@@ -367,7 +367,16 @@ func (r *runner) Run(cs *Case) (ds []Discrepancy) {
 	for _, b := range []string{n["f"], n["g"], n["base"]} {
 		r.c.ClosePools(b)
 		for _, db := range DBs {
-			if _, err := r.c.Pool(db, "app", "").Exec("BRANCH DELETE " + b); err != nil {
+			// A proxy session of a closed pool (or of a crashed
+			// participant) may still be closing: retry while in use.
+			var err error
+			for try := 0; try < 50; try++ {
+				if _, err = r.c.Pool(db, "app", "").Exec("BRANCH DELETE " + b); err == nil || !strings.Contains(err.Error(), "in use by") {
+					break
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			if err != nil {
 				bad(len(cs.Steps), DHarness, "delete %s on %s: %v", b, db, err)
 			}
 		}

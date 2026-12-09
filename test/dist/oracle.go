@@ -269,6 +269,11 @@ func (o *Oracle) Op(i int, db string, stmts []string, commit bool) ([]string, er
 
 // CrashOp: the participant dies inside a local transaction on db.
 func (o *Oracle) CrashOp(i int, db string) (string, error) {
+	if o.trace(i).sub[db] == "dead" {
+		// The participant dies again at the same point, before it reads
+		// the guard the first death left: nothing changes.
+		return "crashed", nil
+	}
 	ok, err := o.admit(i, db)
 	if err != nil || !ok {
 		return Refused, err

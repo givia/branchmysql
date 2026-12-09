@@ -769,3 +769,194 @@ func TestDistAtomicVisibilityObservers(t *testing.T) {
 	expectValues(t, c, -1, 15)
 	noLeftovers(t, c)
 }
+
+// A coordinator stalls before its decision while another one decides the
+// trace and dies before resolving it (the participants' rows in K are still
+// PREPARED). The stalled coordinator must not decide again: the commit
+// sequence number g, already reported, is final (mutation
+// decision-not-final).
+func TestDistStaleCoordinatorAfterDecision(t *testing.T) {
+	c := newCluster(t)
+	aligned(t, c)
+	tr, _ := c.Begin("feature")
+	must(t, setAll(c, tr, 6))
+	stall, reached := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	c.Coord.Hook = func(p string) error {
+		if p == "coord.after-prepare" {
+			once.Do(func() { close(reached); <-stall })
+		}
+		return nil
+	}
+	other, err := dtrace.NewCoordinator(CoordAddr(), user, pass, c.Name+"_coord")
+	must(t, err)
+	for _, db := range DBs {
+		other.SetParticipant(db, c.Proxies[db].Participant())
+	}
+	other.Hook = func(p string) error {
+		if p == "coord.after-decide" {
+			return dtrace.ErrCrash
+		}
+		return nil
+	}
+	var d1 *dtrace.Decision
+	var err1 error
+	done := make(chan struct{})
+	go func() { d1, err1 = c.Finalize(tr); close(done) }()
+	<-reached
+	if _, err := other.Finalize(context.Background(), tr.GID); !errors.Is(err, dtrace.ErrCrash) {
+		t.Fatalf("other coordinator: %v", err)
+	}
+	other.Close()
+	first := decision(t, c, tr)
+	if first.State != dtrace.Committed {
+		t.Fatalf("first decision %+v", first)
+	}
+	close(stall)
+	<-done
+	c.Coord.Hook = nil
+	must(t, err1)
+	final := decision(t, c, tr)
+	if d1.State != dtrace.Committed || d1.G != first.G || final.G != first.G {
+		t.Fatalf("decision changed: first=%+v stalled=%+v final=%+v", first, d1, final)
+	}
+	must(t, c.Recover())
+	expectValues(t, c, -1, 6)
+	expectValues(t, c, first.G, 6)
+	expectValues(t, c, first.G-1, 0)
+	noLeftovers(t, c)
+}
+
+// The coordinator store is replaced by the store of another cluster that
+// is further ahead (its watermark passes every max_g): only the cluster
+// binding tells the participants (mutation no-cluster-binding).
+func TestDistForeignStore(t *testing.T) {
+	c := newCluster(t)
+	aligned(t, c)
+	r, err := rawDB(CoordAddr(), c.Name+"_coord")
+	must(t, err)
+	defer r.Close()
+	for _, s := range []string{
+		"UPDATE dmeta SET cluster_id = 'ffffffffffffffffffffffffffffffff' WHERE id = 1",
+		"UPDATE dseq SET w = w + 1000 WHERE id = 1",
+	} {
+		_, err := r.Exec(s)
+		must(t, err)
+	}
+	must(t, c.StartCoordinator())
+	for _, db := range DBs {
+		c.Proxies[db].Participant().Forget()
+	}
+	tr, err := c.Begin("feature")
+	must(t, err)
+	for _, db := range DBs {
+		q := map[string]string{"a": "UPDATE hotels SET stars = 8", "b": "UPDATE prices SET amount = 8", "c": "UPDATE rooms SET booked = 8"}[db]
+		if _, err := c.Pool(db, "svc", "").Exec(tr.Ctx() + q); err == nil || !strings.Contains(err.Error(), "bound to") {
+			t.Fatalf("%s: foreign store accepted: %v", db, err)
+		}
+	}
+	expectValues(t, c, -1, 0)
+}
+
+// A snapshot read looks up the branch, then a trace with g > S prepares,
+// commits and materializes on that database, then the read runs: it must
+// not see the trace (mutation snapshot-read-unbounded-by-head; the race the
+// model checker found, DIST_PROTOCOL.md §4.4).
+func TestDistSnapshotReadRace(t *testing.T) {
+	c := newCluster(t)
+	aligned(t, c)
+	tr, err := c.Begin("feature")
+	must(t, err)
+	s := tr.S0
+	must(t, setAll(c, tr, 9))
+	conn, err := c.Pool("a", "app", "feature").Conn(context.Background())
+	must(t, err)
+	defer conn.Close()
+	_, err = conn.ExecContext(context.Background(), fmt.Sprintf("BRANCH SNAPSHOT %d", s))
+	must(t, err)
+	pa := c.Proxies["a"].Participant()
+	stall, reached := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	pa.Hook = func(p string) error {
+		if p == "part.view.after-lookup" {
+			once.Do(func() { close(reached); <-stall })
+		}
+		return nil
+	}
+	defer func() { pa.Hook = nil }()
+	var got int
+	var rerr error
+	done := make(chan struct{})
+	go func() {
+		rerr = conn.QueryRowContext(context.Background(), "SELECT stars FROM hotels WHERE hotel_id = 1").Scan(&got)
+		close(done)
+	}()
+	<-reached
+	d, err := c.Finalize(tr)
+	must(t, err)
+	if d.State != dtrace.Committed || d.G <= s {
+		t.Fatalf("%+v (snapshot %d)", d, s)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		si, err := pa.Sub(tr.GID)
+		must(t, err)
+		if si == nil || si.State == dtrace.SubCommitted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("not materialized on a: %+v", si)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	close(stall)
+	<-done
+	must(t, rerr)
+	if got != 0 {
+		t.Fatalf("snapshot %d read %d: saw trace with g=%d", s, got, d.G)
+	}
+	_, _ = conn.ExecContext(context.Background(), "BRANCH SNAPSHOT LATEST")
+	expectValues(t, c, s, 0)
+	expectValues(t, c, -1, 9)
+}
+
+// A statement of a trace reaches a database after the trace was decided
+// there without its knowledge (the prepare and resolve messages to it were
+// lost; its sub-trace is still ACTIVE): it is refused (failure matrix row
+// 22; mutation no-state-check-at-acquire).
+func TestDistLateStatement(t *testing.T) {
+	c := newCluster(t)
+	aligned(t, c)
+	for _, gatewayAbort := range []bool{true, false} {
+		tr, _ := c.Begin("feature")
+		must(t, setAll(c, tr, 4))
+		c.Net.Add(&dtrace.Rule{To: "b", Method: "prepare", DropRequest: true})
+		c.Net.Add(&dtrace.Rule{To: "b", Method: "resolve", DropRequest: true})
+		attempts := c.Coord.PrepareAttempts
+		c.Coord.PrepareAttempts = 1
+		var d *dtrace.Decision
+		var err error
+		if gatewayAbort {
+			d, err = c.Coord.Abort(context.Background(), tr.GID, "gateway gave up")
+		} else {
+			d, err = c.Finalize(tr)
+		}
+		must(t, err)
+		if d.State != dtrace.Aborted {
+			t.Fatalf("%+v", d)
+		}
+		si, err := c.Proxies["b"].Participant().Sub(tr.GID)
+		must(t, err)
+		if si == nil || si.State != dtrace.SubActive {
+			t.Fatalf("sub-trace on b: %+v (the test needs it unresolved)", si)
+		}
+		if _, err := c.Pool("b", "svc", "").Exec(tr.Ctx() + "SELECT amount FROM prices WHERE hotel_id = 1"); err == nil || !strings.Contains(err.Error(), "ABORTED") {
+			t.Fatalf("late statement after %s: %v", d.State, err)
+		}
+		c.Net.Clear()
+		c.Coord.PrepareAttempts = attempts
+		must(t, c.Recover())
+	}
+	expectValues(t, c, -1, 0)
+	noLeftovers(t, c)
+}

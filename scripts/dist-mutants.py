@@ -74,6 +74,9 @@ MUTANTS = {
          "\t\tif t == nil {\n\t\t\trollback(conn)\n\t\t\treturn nil\n\t\t}\n\t\tr, err := conn.Execute(fmt.Sprintf(\"SELECT reason FROM daborts"),
         (COORD, "decided_at = NOW(6) WHERE id = %d AND state = 'PREPARING'\", num(r, 0, 0), t.pk)", "decided_at = NOW(6) WHERE id = %d\", num(r, 0, 0), t.pk)"),
     ],
+    "no-state-check-at-acquire": [
+        (PART, "\tif d.State != Active {\n\t\treason = fmt.Sprintf(\"an operation arrived", "\tif false && d.State != Active {\n\t\treason = fmt.Sprintf(\"an operation arrived"),
+    ],
     # Reservation (§4.2) and materialization (§4.3).
     "prepare-without-reservation": [
         (PART, "\t\tif _, err := conn.Execute(fmt.Sprintf(\"UPDATE %s SET head_revision = %d, dist_pending = %d, dist_epoch = dist_epoch + 1 WHERE id = %d\",\n\t\t\tp.Cat.T(catalog.BranchesTable), rev, rev, s.target)); err != nil {",
