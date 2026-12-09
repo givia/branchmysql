@@ -178,8 +178,8 @@ expected.
 
 `test/dist/failure_test.go`, 3 in-process proxies and an in-process
 coordinator over a fault-injecting network, each database on its own MySQL
-8.4 server. **14/14 pass** (run of 2026-12-09, 305 s). ⏳ A rerun after the
-connection-pool fix (§9) is in progress.
+8.4 server. **14/14 pass**, before and after the connection-pool fix (§11)
+(356 s, `dist-results/failure.log`).
 
 | Test | What it does |
 |---|---|
